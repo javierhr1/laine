@@ -153,7 +153,11 @@ runs:
           tar -xzf "${ARCHIVE_PATH}" -C "${BIN_DIR}"
           chmod +x "${BIN_DIR}/laine"
         else
-          unzip -oq "${ARCHIVE_PATH}" -d "${BIN_DIR}"
+          LAINE_ARCHIVE="$(cygpath -w "${ARCHIVE_PATH}")" LAINE_EXTRACT_DIR="$(cygpath -w "${BIN_DIR}")" \
+            powershell.exe -NoProfile -NonInteractive -Command '
+              $ErrorActionPreference = "Stop"
+              Expand-Archive -LiteralPath $env:LAINE_ARCHIVE -DestinationPath $env:LAINE_EXTRACT_DIR -Force
+            '
         fi
 
         echo "${BIN_DIR}" >> "${GITHUB_PATH}"

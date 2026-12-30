@@ -185,7 +185,11 @@ jobs:
           smoke_dir="$(mktemp -d)"
           trap 'rm -rf "${smoke_dir}"' EXIT
           if [[ "${ARCHIVE}" == "zip" ]]; then
-            unzip -q "${asset}" -d "${smoke_dir}"
+            LAINE_ARCHIVE="$(cygpath -w "${asset}")" LAINE_EXTRACT_DIR="$(cygpath -w "${smoke_dir}")" \
+              powershell.exe -NoProfile -NonInteractive -Command '
+                $ErrorActionPreference = "Stop"
+                Expand-Archive -LiteralPath $env:LAINE_ARCHIVE -DestinationPath $env:LAINE_EXTRACT_DIR
+              '
           else
             tar -xzf "${asset}" -C "${smoke_dir}"
           fi
