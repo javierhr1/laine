@@ -4,7 +4,7 @@ set -euo pipefail
 # Regenerate the audited notices with the pinned tool and compare them to the release copy.
 version=0.9.3
 if [[ "$(cargo about --version 2>/dev/null || true)" != "cargo-about ${version}" ]]; then
-  cargo install cargo-about --locked --version "=${version}"
+  cargo install cargo-about --locked --version "=${version}" --features cli --bin cargo-about
 fi
 
 generated="$(mktemp)"
