@@ -1,0 +1,25 @@
+[package]
+name = "laine-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CLI and MCP server for Laine cross-repository API change impact analysis"
+
+[[bin]]
+name = "laine"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+console.workspace = true
+laine-core.workspace = true
+laine-py.workspace = true
+laine-ts.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

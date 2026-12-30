@@ -1,0 +1,194 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Test release verification
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -B -m unittest discover -s .github/scripts
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      # Package and verify all workspace crates together so Cargo resolves
+      # intra-workspace dependencies via its temporary local registry before
+      # laine-core is published to crates.io.
+      - name: Verify crates.io packaging
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo package --workspace --locked
+
+  msrv:
+    name: Rust 1.98.0 quickstart
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Laine with the minimum Rust version
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          cargo +1.98.0 install --locked --path crates/laine-cli --root "$RUNNER_TEMP/laine-msrv"
+
+      - name: Run the quick start from an empty directory
+        shell: bash
+        run: |
+          export PATH="$RUNNER_TEMP/laine-msrv/bin:$PATH"
+          work="$(mktemp -d)"
+          export LAINE_HOME="$work/laine-home"
+          mkdir "$work/shop"
+          cd "$work/shop"
+
+          commit() {
+            git -C "$1" add .
+            git -C "$1" -c user.name=CI -c user.email=ci@example.invalid commit -qm "$2"
+          }
+          for repo in orders-api billing-api storefront-web; do
+            git init -q -b main "$repo"
+          done
+
+          cat > orders-api/openapi.yaml <<'YAML'
+          openapi: 3.0.3
+          info:
+            title: Orders API
+            version: 1.0.0
+          paths:
+            /orders/{id}:
+              get:
+                responses:
+                  '200':
+                    description: Order
+                    content:
+                      application/json:
+                        schema:
+                          type: object
+                          properties:
+                            id: { type: string }
+                            total: { type: number }
+          YAML
+          mkdir billing-api/src storefront-web/src
+          cat > billing-api/src/invoice.ts <<'TS'
+          export async function invoiceAmount(id: string): Promise<number> {
+            const res = await fetch(`http://orders-api/orders/${id}`);
+            const order = await res.json();
+            return order.total;
+          }
+          TS
+          cat > storefront-web/src/summary.ts <<'TS'
+          import axios from "axios";
+
+          export async function orderSummary(id: string): Promise<string> {
+            const response = await axios.get(`http://orders-api/orders/${id}`);
+            return `Total: ${response.data.total}`;
+          }
+          TS
+          for repo in orders-api billing-api storefront-web; do
+            commit "$repo" initial
+          done
+
+          # Run a command in every output format and require a breaking result.
+          expect_breaking() {
+            local name="$1" format status
+            shift
+            for format in terminal json markdown sarif; do
+              status=0
+              "$@" --format "$format" > "$work/$name.$format" || status=$?
+              if [[ "$status" -ne 2 ]]; then
+                echo "Expected exit code 2 for the $name run ($format), got $status." >&2
+                exit 1
+              fi
+            done
+            jq -e '.target_repo == "orders-api" and (.findings | length > 0)' "$work/$name.json"
+            jq -e '.version == "2.1.0" and (.runs[0].results | length > 0)' "$work/$name.sarif"
+            grep -Fq 'RESULT:' "$work/$name.terminal"
+            grep -Fq '## Laine Impact Analysis' "$work/$name.markdown"
+            grep -Fq 'billing-api/src/invoice.ts' "$work/$name.terminal"
+            grep -Fq 'storefront-web/src/summary.ts' "$work/$name.terminal"
+          }
+
+          # Without a laine.toml: an uncommitted change, a committed one and a simulation.
+          sed -i '/total:/d' orders-api/openapi.yaml
+          expect_breaking uncommitted laine check
+          grep -Fq 'Consumers were inferred without a laine.toml' "$work/uncommitted.terminal"
+
+          git -C orders-api checkout -qb my-change
+          commit orders-api "remove total"
+          git -C orders-api checkout -q main
+          expect_breaking committed laine analyze --repo orders-api --base main --head my-change
+          expect_breaking simulated laine simulate --service orders-api --method GET \
+            --path '/orders/:id' --change remove-response-field --field total
+
+          # With a laine.toml.
+          cat > laine.toml <<'TOML'
+          version = 1
+
+          [[services]]
+          name = "orders-api"
+          path = "./orders-api"
+          openapi = "openapi.yaml"
+          base_urls = ["http://orders-api"]
+
+          [[services]]
+          name = "billing-api"
+          path = "./billing-api"
+
+          [[services]]
+          name = "storefront-web"
+          path = "./storefront-web"
+          TOML
+          laine index --config laine.toml
+
+          laine analyze --config laine.toml --repo orders-api \
+            --base main --head main --format json > "$work/compatible.json"
+          jq -e '.target_repo == "orders-api" and (.findings | length == 0)' "$work/compatible.json"
+
+          expect_breaking configured laine analyze --config laine.toml --repo orders-api \
+            --base main --head my-change
+
+          status=0
+          laine analyze --config ./missing.toml --repo orders-api > "$work/error.log" 2>&1 || status=$?
+          if [[ "$status" -ne 1 ]]; then
+            echo "Expected exit code 1 for a missing configuration, got $status." >&2
+            cat "$work/error.log" >&2
+            exit 1
+          fi

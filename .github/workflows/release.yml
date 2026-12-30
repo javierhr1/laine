@@ -1,0 +1,297 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing stable release tag (e.g. v0.2.0). Required when running from a branch."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve:
+    name: Resolve release source
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      # Keep the verifier available when a manual run builds an older tag.
+      - name: Checkout release verifier
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Resolve existing stable tag to a commit
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: |
+          sha="$(python3 release-tools/.github/scripts/verify_release.py resolve "${TAG}" "${GITHUB_REPOSITORY}")"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${sha}" != "${GITHUB_SHA}" ]]; then
+            echo "::error::Tag ${TAG} no longer points to the triggering commit."
+            exit 1
+          fi
+          printf 'tag=%s\nsha=%s\n' "${TAG}" "${sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Verify the workspace version matches the tag
+        shell: bash
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+        run: python3 release-tools/.github/scripts/verify_release.py version "${TAG}" source/Cargo.toml
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: laine
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: laine
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: laine.exe
+
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }} -p laine-cli --bin laine
+
+      - name: Package Unix archive and SHA-256 checksum
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="dist/stage"
+          ASSET="laine-${TAG}-${TARGET}.tar.gz"
+          mkdir -p "${STAGE_DIR}"
+          cp "target/${TARGET}/release/${BIN}" "${STAGE_DIR}/${BIN}"
+          cp LICENSE README.md "${STAGE_DIR}/"
+          chmod +x "${STAGE_DIR}/${BIN}"
+          tar -czf "dist/${ASSET}" -C "${STAGE_DIR}" "${BIN}" LICENSE README.md
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              hash="$(sha256sum -b < "${ASSET}")"
+            else
+              hash="$(shasum -a 256 -b < "${ASSET}")"
+            fi
+            printf '%s  %s\n' "${hash%% *}" "${ASSET}" > "${ASSET}.sha256"
+          )
+
+      - name: Package Windows archive and SHA-256 checksum
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stageDir = "dist/stage"
+          $asset = "laine-$($env:TAG)-$($env:TARGET).zip"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/$($env:BIN)" "$stageDir/$($env:BIN)"
+          Copy-Item "LICENSE", "README.md" "$stageDir/"
+          Compress-Archive -Path "$stageDir/$($env:BIN)", "$stageDir/LICENSE", "$stageDir/README.md" -DestinationPath "dist/$asset" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/$asset").Hash.ToLowerInvariant()
+          "$hash  $asset`n" | Set-Content -Path "dist/$asset.sha256" -Encoding ascii -NoNewline
+
+      - name: Smoke test the packaged binary
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          asset="dist/laine-${TAG}-${TARGET}.${ARCHIVE}"
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "${smoke_dir}"' EXIT
+          if [[ "${ARCHIVE}" == "zip" ]]; then
+            unzip -q "${asset}" -d "${smoke_dir}"
+          else
+            tar -xzf "${asset}" -C "${smoke_dir}"
+          fi
+          actual="$("${smoke_dir}/${BIN}" --version)"
+          if [[ "${actual%$'\r'}" != "laine ${TAG#v}" ]]; then
+            echo "::error::Expected laine ${TAG#v} from ${asset}, got ${actual}."
+            exit 1
+          fi
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/laine-*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.resolve.outputs.tag }}
+
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Checkout release verifier
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+
+      - name: Verify the full release and generate SHA256SUMS.txt
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: python3 release-tools/.github/scripts/verify_release.py assets "${TAG}" dist
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          current_sha="$(python3 release-tools/.github/scripts/verify_release.py resolve "${TAG}" "${GITHUB_REPOSITORY}")"
+          if [[ "${current_sha}" != "${SHA}" ]]; then
+            echo "::error::Tag ${TAG} moved after it was resolved."
+            exit 1
+          fi
+          # With assets, gh creates a new draft and publishes it only after every upload succeeds.
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag \
+            --target "${SHA}" --generate-notes dist/release-*/* dist/SHA256SUMS.txt
+
+  packages:
+    name: Update Scoop and Homebrew manifests
+    needs: [resolve, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Releases share the default branch, so update it one release at a time.
+    concurrency:
+      group: release-packages
+
+    steps:
+      # The persisted token lets this checkout push the manifest commit.
+      - name: Checkout default branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: repository
+
+      - name: Checkout release tools
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Render manifests from the published checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --pattern SHA256SUMS.txt --dir "${RUNNER_TEMP}/published"
+          python3 -B release-tools/.github/scripts/render_packages.py \
+            "${TAG}" "${RUNNER_TEMP}/published/SHA256SUMS.txt" repository
+
+      - name: Commit and push the manifests
+        id: push
+        shell: bash
+        working-directory: repository
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git add -- bucket/laine.json Formula/laine.rb
+          if git diff --cached --quiet; then
+            echo "Package manifests already up to date."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "chore(ci): update package manifests to ${TAG}"
+          if ! git push origin "HEAD:refs/heads/${BRANCH}"; then
+            echo "::error::Release ${TAG} is published, but the push to ${BRANCH} was rejected (branch protection or a concurrent commit). Re-run this job, or commit the files from the package-manifests artifact through a pull request."
+            exit 1
+          fi
+
+      - name: Keep the manifests when the push is rejected
+        if: failure() && steps.push.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-manifests
+          overwrite: true
+          path: |
+            repository/bucket/laine.json
+            repository/Formula/laine.rb
+          if-no-files-found: error
