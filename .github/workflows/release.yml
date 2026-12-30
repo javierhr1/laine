@@ -7,7 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing stable release tag (e.g. v0.2.0). Required when running from a branch."
+        description: "Existing stable release tag (e.g. v0.3.0). Leave blank to rehearse."
+        required: false
+        default: ""
+      commit:
+        description: "Full commit SHA to rehearse. Defaults to the selected ref."
         required: false
         default: ""
 
@@ -22,25 +26,39 @@ jobs:
     name: Resolve release source
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.source.outputs.tag }}
+      tag: ${{ steps.version.outputs.tag }}
       sha: ${{ steps.source.outputs.sha }}
     steps:
       # Keep the verifier available when a manual run builds an older tag.
       - name: Checkout release verifier
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: release-tools
           sparse-checkout: .github/scripts
           persist-credentials: false
 
-      - name: Resolve existing stable tag to a commit
+      - name: Resolve the tag or rehearsal commit
         id: source
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+          TAG: ${{ (github.event_name == 'push' && github.ref_name) || inputs.tag || '' }}
+          REHEARSAL_SHA: ${{ inputs.commit }}
         run: |
+          if [[ -n "${TAG}" && -n "${REHEARSAL_SHA}" ]]; then
+            echo "::error::Choose an existing tag or a rehearsal commit."
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -z "${TAG}" ]]; then
+            sha="${REHEARSAL_SHA:-${GITHUB_SHA}}"
+            if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Use a full commit SHA for the rehearsal."
+              exit 1
+            fi
+            printf 'sha=%s\n' "${sha}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           sha="$(python3 release-tools/.github/scripts/verify_release.py resolve "${TAG}" "${GITHUB_REPOSITORY}")"
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${sha}" != "${GITHUB_SHA}" ]]; then
             echo "::error::Tag ${TAG} no longer points to the triggering commit."
@@ -48,18 +66,28 @@ jobs:
           fi
           printf 'tag=%s\nsha=%s\n' "${TAG}" "${sha}" >> "${GITHUB_OUTPUT}"
 
-      - name: Checkout tagged commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Checkout source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.source.outputs.sha }}
           path: source
           persist-credentials: false
 
-      - name: Verify the workspace version matches the tag
+      - name: Verify or derive the archive tag
+        id: version
         shell: bash
         env:
           TAG: ${{ steps.source.outputs.tag }}
-        run: python3 release-tools/.github/scripts/verify_release.py version "${TAG}" source/Cargo.toml
+        run: |
+          tag="$(python3 release-tools/.github/scripts/verify_release.py version "${TAG}" source/Cargo.toml)"
+          printf 'tag=%s\n' "${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust for the license check
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Verify third-party licenses
+        working-directory: source
+        run: bash .github/scripts/check_licenses.sh
 
   build:
     name: Build (${{ matrix.target }})
@@ -83,8 +111,8 @@ jobs:
             bin: laine.exe
 
     steps:
-      - name: Checkout tagged commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Checkout source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
@@ -114,9 +142,9 @@ jobs:
           ASSET="laine-${TAG}-${TARGET}.tar.gz"
           mkdir -p "${STAGE_DIR}"
           cp "target/${TARGET}/release/${BIN}" "${STAGE_DIR}/${BIN}"
-          cp LICENSE README.md "${STAGE_DIR}/"
+          cp LICENSE README.md THIRD-PARTY-LICENSES "${STAGE_DIR}/"
           chmod +x "${STAGE_DIR}/${BIN}"
-          tar -czf "dist/${ASSET}" -C "${STAGE_DIR}" "${BIN}" LICENSE README.md
+          tar -czf "dist/${ASSET}" -C "${STAGE_DIR}" "${BIN}" LICENSE README.md THIRD-PARTY-LICENSES
           (
             cd dist
             if command -v sha256sum >/dev/null 2>&1; then
@@ -140,8 +168,8 @@ jobs:
           $asset = "laine-$($env:TAG)-$($env:TARGET).zip"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "target/$($env:TARGET)/release/$($env:BIN)" "$stageDir/$($env:BIN)"
-          Copy-Item "LICENSE", "README.md" "$stageDir/"
-          Compress-Archive -Path "$stageDir/$($env:BIN)", "$stageDir/LICENSE", "$stageDir/README.md" -DestinationPath "dist/$asset" -Force
+          Copy-Item "LICENSE", "README.md", "THIRD-PARTY-LICENSES" "$stageDir/"
+          Compress-Archive -Path "$stageDir/$($env:BIN)", "$stageDir/LICENSE", "$stageDir/README.md", "$stageDir/THIRD-PARTY-LICENSES" -DestinationPath "dist/$asset" -Force
           $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/$asset").Hash.ToLowerInvariant()
           "$hash  $asset`n" | Set-Content -Path "dist/$asset.sha256" -Encoding ascii -NoNewline
 
@@ -168,16 +196,56 @@ jobs:
           fi
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
           path: |
             dist/laine-*
           if-no-files-found: error
+          overwrite: true
+
+  prepare:
+    name: Verify archives and render package manifests
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+
+      - name: Verify the full release and render manifests
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          python3 -B .github/scripts/verify_release.py assets "${TAG}" dist
+          mkdir -p package-plan
+          mv dist/SHA256SUMS.txt package-plan/
+          python3 -B .github/scripts/render_packages.py "${TAG}" package-plan/SHA256SUMS.txt package-plan
+
+      - name: Upload checksums and package manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-plan
+          path: package-plan
+          if-no-files-found: error
+          overwrite: true
 
   publish:
     name: Publish GitHub Release
-    needs: [resolve, build]
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.commit == '')
+    needs: [resolve, prepare]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -185,31 +253,24 @@ jobs:
       group: release-${{ needs.resolve.outputs.tag }}
 
     steps:
-      - name: Checkout tagged commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ needs.resolve.outputs.sha }}
-          path: source
-          persist-credentials: false
-
       - name: Checkout release verifier
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
-          path: release-tools
           sparse-checkout: .github/scripts
           persist-credentials: false
 
-      - name: Download all build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: release-*
           path: dist
 
-      - name: Verify the full release and generate SHA256SUMS.txt
-        shell: bash
-        env:
-          TAG: ${{ needs.resolve.outputs.tag }}
-        run: python3 release-tools/.github/scripts/verify_release.py assets "${TAG}" dist
+      - name: Download checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-plan
+          path: package-plan
 
       - name: Create GitHub Release
         shell: bash
@@ -218,17 +279,20 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
         run: |
-          current_sha="$(python3 release-tools/.github/scripts/verify_release.py resolve "${TAG}" "${GITHUB_REPOSITORY}")"
+          current_sha="$(python3 .github/scripts/verify_release.py resolve "${TAG}" "${GITHUB_REPOSITORY}")"
           if [[ "${current_sha}" != "${SHA}" ]]; then
             echo "::error::Tag ${TAG} moved after it was resolved."
             exit 1
           fi
           # With assets, gh creates a new draft and publishes it only after every upload succeeds.
           gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag \
-            --target "${SHA}" --generate-notes dist/release-*/* dist/SHA256SUMS.txt
+            --target "${SHA}" --generate-notes dist/release-*/* package-plan/SHA256SUMS.txt
 
   packages:
     name: Update Scoop and Homebrew manifests
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.commit == '')
     needs: [resolve, publish]
     runs-on: ubuntu-latest
     permissions:
@@ -240,13 +304,13 @@ jobs:
     steps:
       # The persisted token lets this checkout push the manifest commit.
       - name: Checkout default branch
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           path: repository
 
       - name: Checkout release tools
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: release-tools
@@ -287,7 +351,7 @@ jobs:
 
       - name: Keep the manifests when the push is rejected
         if: failure() && steps.push.outcome == 'failure'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-manifests
           overwrite: true

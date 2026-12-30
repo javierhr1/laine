@@ -1,0 +1,53 @@
+Laine third-party licenses
+==========================
+
+This file is generated with cargo-about from the locked dependency graph for
+Linux x64, macOS ARM64, and Windows x64. See about.toml for the license policy.
+
+Additional notices
+------------------
+
+Ryū (ryu source headers)
+Copyright 2018 Ulf Adams
+
+oxc_index (LICENSE-APACHE)
+Copyright 2016 The Miri Developers
+
+encode_unicode (source headers)
+Copyright 2016-2022 Torbjørn Birch Moltu
+Copyright 2018 Aljoscha Meyer
+
+siphasher (COPYING)
+Copyright 2012-2016 The Rust Project Developers.
+Copyright 2016-2026 Frank Denis.
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+option.
+
+serde_json (source notice for lexical number parsing)
+Copyright Alexander Huszagh.
+
+LibYAML (upstream License, translated in unsafe-libyaml)
+Copyright (c) 2017-2020 Ingy döt Net
+Copyright (c) 2006-2016 Kirill Simonov
+
+SQLite (bundled via libsqlite3-sys, in the public domain)
+The author disclaims copyright to this source code. In place of
+a legal notice, here is a blessing:
+
+  May you do good and not evil.
+  May you find forgiveness for yourself and forgive others.
+  May you share freely, never taking more than you give.
+
+{{#each licenses}}
+===============================================================================
+{{name}} ({{id}})
+Applies to:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

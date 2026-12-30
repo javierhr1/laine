@@ -1,17 +1,17 @@
 # Installation
 
-No GitHub Release has been published yet (the workspace version in [`Cargo.toml`](../Cargo.toml) is `0.2.0`, and no release tags or package manifests are published yet). Until the first release is published, build and install Laine from source with Cargo.
+Build from source with Cargo or choose a prebuilt binary for a published release.
 
 ## Availability by Method
 
 | Method | Platforms | Availability |
 | --- | --- | --- |
-| Cargo (`cargo install` / `cargo build`) | Linux, macOS, Windows | Available now (requires Rust `1.98.0+` and Git on `PATH`) |
-| Scoop | Windows x64 | Available from the first published release |
-| Homebrew | macOS ARM64, Linux x64 | Available from the first published release |
-| Direct release archive download | Linux x64 (GNU libc), macOS ARM64, Windows x64 | Available from the first published release |
+| Cargo (`cargo install` / `cargo build`) | Linux, macOS, Windows | Requires Rust `1.98.0+` and Git on `PATH` |
+| Scoop | Windows x64 | For published releases |
+| Homebrew | macOS ARM64, Linux x64 | For published releases |
+| Direct release archive download | Linux x64 (GNU libc), macOS ARM64, Windows x64 | For published releases |
 
-## Build from Source with Cargo (Available Now)
+## Build from Source with Cargo
 
 Requires Rust `1.98.0+` (`rust-version = "1.98.0"` in `Cargo.toml`) and Git available on `PATH`.
 
@@ -35,7 +35,7 @@ Verify the installed binary:
 laine --version
 ```
 
-## Prebuilt Binaries (From First Published Release)
+## Prebuilt Binaries
 
 The release workflow ([`.github/workflows/release.yml`](../.github/workflows/release.yml)) builds prebuilt archives for three targets:
 
@@ -43,7 +43,7 @@ The release workflow ([`.github/workflows/release.yml`](../.github/workflows/rel
 - macOS ARM64 (Apple silicon): `aarch64-apple-darwin` (`.tar.gz`)
 - Windows x64: `x86_64-pc-windows-msvc` (`.zip`)
 
-It also publishes `bucket/laine.json` (Scoop) and `Formula/laine.rb` (Homebrew) after a release is published. None of the commands below will succeed until the first release is published.
+The release workflow updates `bucket/laine.json` (Scoop) and `Formula/laine.rb` (Homebrew) after publishing the archives. Each archive contains the binary, README, project license, and third-party notices.
 
 ### Scoop (Windows)
 
@@ -73,7 +73,7 @@ BASE="https://github.com/javierhr1/laine/releases/download/${TAG}"
 curl -fLO "${BASE}/${ASSET}"
 curl -fLO "${BASE}/${ASSET}.sha256"
 # macOS: use "shasum -a 256 -c" instead of "sha256sum -c"
-sha256sum -c "${ASSET}.sha256" && tar -xzf "${ASSET}" laine
+sha256sum -c "${ASSET}.sha256" && tar -xzf "${ASSET}"
 ```
 
 #### Windows x64 (PowerShell)

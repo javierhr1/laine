@@ -45,6 +45,7 @@ def parse_checksums(tag, text):
 
 
 def render_scoop(tag, digests):
+    # Scoop retains the notices alongside the executable when it extracts the ZIP.
     version = stable_version(tag)
     target = "x86_64-pc-windows-msvc"
     manifest = {
@@ -71,6 +72,7 @@ def render_scoop(tag, digests):
 
 
 def render_homebrew(tag, digests):
+    # Keep the notices with the installed formula so Homebrew retains them.
     stable_version(tag)
     macos = "aarch64-apple-darwin"
     linux = "x86_64-unknown-linux-gnu"
@@ -99,6 +101,7 @@ def render_homebrew(tag, digests):
 
   def install
     bin.install "laine"
+    pkgshare.install "THIRD-PARTY-LICENSES"
   end
 
   test do

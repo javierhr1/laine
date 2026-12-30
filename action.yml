@@ -30,7 +30,7 @@ inputs:
     required: false
     default: "true"
   laine-version:
-    description: "Laine release tag to download (vX.Y.Z; no release is published yet), or 'source' to use PATH / build from source with Cargo"
+    description: "Published Laine release tag to download (vX.Y.Z), or 'source' to use PATH / build from source with Cargo"
     required: false
     default: "source"
 
@@ -206,14 +206,14 @@ runs:
     - name: Post or update Pull Request comment
       if: ${{ inputs.comment-pr == 'true' && github.event_name == 'pull_request' }}
       continue-on-error: true
-      uses: actions/github-script@v7
+      uses: actions/github-script@v9
       env:
         REPORT_PATH: ${{ steps.run-laine.outputs.report-path }}
         LAINE_FORMAT: ${{ inputs.format }}
         LAINE_EXIT_CODE: ${{ steps.run-laine.outputs.exit-code }}
       with:
         script: |
-          const fs = require("fs");
+          const fs = require("node:fs");
           const marker = "<!-- laine-impact-report -->";
           const reportPath = process.env.REPORT_PATH;
           const format = process.env.LAINE_FORMAT || "markdown";
