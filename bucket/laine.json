@@ -1,0 +1,26 @@
+{
+    "version": "0.3.0",
+    "description": "Cross-repository API change impact analyzer",
+    "homepage": "https://github.com/javierhr1/laine",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/javierhr1/laine/releases/download/v0.3.0/laine-v0.3.0-x86_64-pc-windows-msvc.zip",
+            "hash": "015286534e65d445371d283f3aa2aaeb3d156f73f6c15123d3701bfaae5f1537"
+        }
+    },
+    "bin": "laine.exe",
+    "checkver": {
+        "github": "https://github.com/javierhr1/laine"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/javierhr1/laine/releases/download/v$version/laine-v$version-x86_64-pc-windows-msvc.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}
