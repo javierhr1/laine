@@ -44,10 +44,10 @@ Requires Rust `1.98.0+` and Git on `PATH`:
 cargo install --locked --git https://github.com/javierhr1/laine laine-cli
 ```
 
-Prebuilt binaries, Scoop, and Homebrew start with the first published release; see [docs/installation.md](./docs/installation.md) for checksum verification and local builds.
+Find prebuilt binaries on the [releases page](https://github.com/javierhr1/laine/releases). See [the installation guide](./docs/installation.md) for platform support and checksum verification.
 
 <details>
-<summary>Scoop and Homebrew (available from the first release)</summary>
+<summary>Scoop and Homebrew for published releases</summary>
 
 ```bash
 # Windows (Scoop)
@@ -148,6 +148,7 @@ Minimal step (`fetch-depth: 0` on the API checkout, `pull-requests: write` for c
 ```
 
 See [docs/github-action.md](./docs/github-action.md) for the complete workflow, inputs, outputs, private repo tokens, SARIF upload, and full comment sample.
+For a prebuilt binary, pin the Action and `laine-version` to the same published release tag.
 
 ## Tell Laine which repositories belong together
 

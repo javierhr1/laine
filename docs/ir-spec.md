@@ -1,7 +1,7 @@
 # Laine Intermediate Representation (IR) & JSON Report Specification
 
 - **Schema Version:** `1`
-- **Status:** Stable through Laine `v0.2.0`
+- **Status:** Stable through Laine `v0.3.0`
 - **Authoritative Rust Definitions:** [`crates/laine-core/src/model.rs`](../crates/laine-core/src/model.rs), [`crates/laine-core/src/graph.rs`](../crates/laine-core/src/graph.rs), [`crates/laine-core/src/impact.rs`](../crates/laine-core/src/impact.rs)
 
 ---
@@ -13,7 +13,7 @@ Laine decouples language- and framework-specific static extractors from impact a
 1. **Multi-Language Intermediate Representation (IR) & Dependency Graph:** Normalized endpoints, contract changes, HTTP consumer calls, field reads, and unresolved dynamic calls ingested into a directed `petgraph::DiGraph`.
 2. **Versioned JSON Report (`AnalysisReport`, `schema_version: 1`):** Byte-for-byte deterministic structured output consumed by CI gates, Pull Request bots, golden tests, and downstream tooling.
 
-Laine 0.2.0 retains JSON `schema_version: 1` for `analyze`, `check`, and `simulate`. A simulation runs the same impact engine against a hypothetical change and its selected producer revision. The read-only MCP tool `laine_simulate_change` returns the same report structure.
+Laine 0.3.0 retains JSON `schema_version: 1` for `analyze`, `check`, and `simulate`. A simulation runs the same impact engine against a hypothetical change and its selected producer revision. The read-only MCP tool `laine_simulate_change` returns the same report structure.
 
 ---
 

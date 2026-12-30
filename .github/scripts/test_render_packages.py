@@ -69,6 +69,7 @@ class RenderTests(unittest.TestCase):
         )
 
     def test_homebrew_formula(self):
+        # Check both platform downloads and the installed notices.
         self.render("v0.3.0")
         formula = self.formula.read_text(encoding="utf-8")
         macos = f"{BASE_URL}/v0.3.0/laine-v0.3.0-aarch64-apple-darwin.tar.gz"
@@ -78,6 +79,7 @@ class RenderTests(unittest.TestCase):
         self.assertIn("  on_macos do\n    depends_on arch: :arm64\n", formula)
         self.assertIn("  on_linux do\n    depends_on arch: :x86_64\n", formula)
         self.assertIn('shell_output("#{bin}/laine --version")', formula)
+        self.assertIn('pkgshare.install "THIRD-PARTY-LICENSES"', formula)
         self.assertNotIn(WINDOWS, formula)
 
     @unittest.skipUnless(shutil.which("ruby"), "ruby is not installed")

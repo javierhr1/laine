@@ -6,7 +6,7 @@ Laine ships a composite GitHub Action ([`action.yml`](../action.yml)) that runs 
 
 1. **Installs or resolves `laine`:**
    - With `laine-version: source` (default), the Action reuses a `laine` binary on `PATH` if its `analyze --help` output includes `--no-snippets` (and `sarif` when `format: sarif`). Otherwise it compiles `laine` from the Action checkout using `cargo build --locked --release`.
-   - With a release tag (for example `vX.Y.Z`), the Action downloads the matching platform archive from GitHub Releases (Linux x64, macOS ARM64, or Windows x64) and verifies it against its `.sha256` file before extracting. No release is published yet; use `laine-version: source` until the first release is published (see [Installation](./installation.md)).
+   - With a release tag (for example `vX.Y.Z`), the Action downloads the matching platform archive from GitHub Releases (Linux x64, macOS ARM64, or Windows x64) and verifies it against its `.sha256` file before extracting. Choose a tag listed on the [releases page](https://github.com/javierhr1/laine/releases), or use `laine-version: source`.
 2. **Runs `laine analyze --no-snippets`:** Executes analysis with `--no-snippets` enabled automatically to omit evidence snippets/descriptions and suppress detailed non-JSON errors in shared CI output. A pinned release binary must support `--no-snippets` (and `sarif` when `format: sarif`). Writes output to `${RUNNER_TEMP}/laine-report.md` (or `${RUNNER_TEMP}/laine-report.sarif` for `format: sarif`).
 3. **Posts or updates one PR comment:** On `pull_request` events when `comment-pr: "true"`, posts or updates the single `github-actions[bot]` comment whose first line is `<!-- laine-impact-report -->`. Long reports are truncated at 65,000 characters. `json` and `terminal` outputs are wrapped in fenced code blocks; `sarif` posts a short summary line.
 4. **Propagates the exit code:** Exits with `laine analyze`'s exit code (`0` passed, `2` policy blocked, `1` runtime/config error, `64` invalid usage). The analysis exit code still applies even if the PR comment step fails with HTTP 403 or 404.
@@ -31,13 +31,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout producer repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: orders-api
           fetch-depth: 0
 
       - name: Checkout consumer repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: your-org/billing-api
           path: billing-api
@@ -76,7 +76,7 @@ jobs:
           laine-version: source
 ```
 
-`fetch-depth: 0` is required on the producer checkout so both `base` and `head` commits exist locally. Once a release is published, pin the Action to that release tag and set `laine-version` to the same tag to download the prebuilt binary instead of compiling with Cargo.
+`fetch-depth: 0` is required on the producer checkout so both `base` and `head` commits exist locally. To use a published release, pin the Action to that release tag and set `laine-version` to the same tag to download the prebuilt binary instead of compiling with Cargo.
 
 See [Configuration Reference](./configuration.md) for all `laine.toml` options, including `fail_on` defaults.
 
@@ -107,7 +107,7 @@ Taken directly from [`action.yml`](../action.yml):
 
 - **`contents: read`:** Required to check out the producer repository.
 - **`pull-requests: write`:** Required to create or update the sticky PR comment. If missing or forbidden (for example on pull requests from forks), the comment step logs a warning and continues; the final step still propagates Laine's exit code.
-- **Private consumer repositories:** The default `GITHUB_TOKEN` only accesses the repository running the workflow. Pass a fine-grained personal access token or GitHub App installation token with `contents: read` to `actions/checkout@v4`'s `token` input for each private consumer checkout.
+- **Private consumer repositories:** The default `GITHUB_TOKEN` only accesses the repository running the workflow. Pass a fine-grained personal access token or GitHub App installation token with `contents: read` to `actions/checkout@v7`'s `token` input for each private consumer checkout.
 - **Private repositories with SARIF upload:** Grant both `security-events: write` and `actions: read` at the workflow or job level.
 - **Redacting snippets:** The Action always passes `--no-snippets`, keeping file paths, line numbers, and dependency paths while omitting source snippets and detailed non-JSON errors. Locally, `analyze`, `check`, `consumers`, `simulate`, and `mcp` also accept `--no-snippets` (see [MCP Server](./mcp.md)).
 
