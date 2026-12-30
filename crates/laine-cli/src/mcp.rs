@@ -1,9 +1,9 @@
 use std::env;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 
 use laine_core::config::{PolicyConfig, WorkspaceConfig};
-use laine_core::error::{LaineError, Result};
+use laine_core::error::{LaineError, Result, toml_position};
 use laine_core::git::{STAGED_REV, to_git_posix_path};
 use laine_core::model::{AnalysisReport, EndpointId, HttpMethod};
 use laine_core::policy::{evaluate_policy, matching_ignore_patterns};
@@ -29,7 +29,15 @@ use crate::report::{
 };
 
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+// Offered to clients that ask for a version that is not supported.
+const LATEST_PROTOCOL_VERSION: &str = PROTOCOL_VERSIONS[0];
+// Clients put this in the model's context, so it says when to reach for the tools.
+const INSTRUCTIONS: &str = "Laine finds which repositories break when an HTTP API changes. \
+The code that calls an API usually lives in other repositories, which reading the current one does \
+not show. Before saying whether an API or OpenAPI change is safe, and before removing or changing \
+an endpoint or field, call laine_analyze (edits or branches that exist) or laine_simulate_change \
+(planned edits). To list who uses an endpoint or field, call laine_consumers. Pass `cwd` with the \
+repository or project folder. If coverage is incomplete, say so and do not call the change safe.";
 const HTTP_METHODS: [&str; 8] = [
     "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE",
 ];
@@ -268,14 +276,14 @@ impl Tool {
                     }),
                 );
                 (
-                    "Predict the consumer impact and policy result of a hypothetical contract change.",
+                    "Predict the consumer impact and policy result of a hypothetical contract change. Use it before editing, to check whether removing or changing an endpoint, field or parameter is safe: callers usually live in other repositories.",
                     &["method", "path", "change"],
                 )
             }
             Self::Analyze => {
                 properties.insert("staged".into(), flag());
                 (
-                    "Analyze breaking API changes between two Git revisions and evaluate workspace policy.",
+                    "Analyze breaking API changes between two Git revisions and evaluate workspace policy. Use it before judging whether edits or a branch that touch an HTTP API or OpenAPI document are safe: callers usually live in other repositories.",
                     &[],
                 )
             }
@@ -344,6 +352,8 @@ impl Tool {
         {
             return None;
         }
+        // Kept to explain a failure after the arguments are consumed.
+        let selection: Selection = parse_args(arguments.clone())?;
         let result = match self {
             Self::Consumers => {
                 let args: ConsumersArgs = parse_args(arguments)?;
@@ -398,14 +408,44 @@ impl Tool {
                 Self::SimulateChange => "Simulate",
                 _ => "Analysis",
             };
-            let (code, remediation, message) = classify_laine_error(command, &error);
+            let (code, remediation, message) =
+                describe_error(command, &error, &selection, defaults);
             tool_result(
-                message,
-                json!(cli_error_report(1, code, remediation, message)),
+                message.clone(),
+                json!(cli_error_report(1, code, remediation, &message)),
                 true,
             )
         }))
     }
+}
+
+// Classify like the CLI, and add what an MCP client needs to act: it has no CLI flags to pass and
+// cannot see where a broken configuration is.
+fn describe_error(
+    command: &str,
+    error: &LaineError,
+    selection: &Selection,
+    defaults: &ServerDefaults,
+) -> (&'static str, &'static str, String) {
+    let (code, remediation, message) = classify_laine_error(command, error);
+    let message = match error {
+        LaineError::ProducerSelection { producers, .. } => {
+            let argument = match command {
+                "Consumers" | "Simulate" => "service",
+                _ => "repo",
+            };
+            format!(
+                "Several services publish an API ({}). Pass one of them in the `{argument}` argument.",
+                producers.join(", ")
+            )
+        }
+        LaineError::ConfigParse(_) => match selection.broken_config(defaults) {
+            Some(location) => format!("{message} {location}"),
+            None => message.to_owned(),
+        },
+        _ => message.to_owned(),
+    };
+    (code, remediation, message)
 }
 
 // Advertise the required and forbidden fields for each hypothetical change.
@@ -435,7 +475,10 @@ pub fn serve(
     while input.read_until(b'\n', &mut line)? != 0 {
         let frame = line.strip_suffix(b"\n").unwrap_or(&line);
         let frame = frame.strip_suffix(b"\r").unwrap_or(frame);
-        if let Some(response) = respond(frame, defaults) {
+        // A blank line is not a message.
+        if !frame.iter().all(u8::is_ascii_whitespace)
+            && let Some(response) = respond(frame, defaults)
+        {
             writeln!(output, "{response}")?;
             output.flush()?;
         }
@@ -475,18 +518,19 @@ fn respond(frame: &[u8], defaults: &ServerDefaults) -> Option<Value> {
     })
 }
 
-// Negotiate the requested version or fall back to the server's default.
+// Negotiate the requested version or offer the latest one.
 fn initialize(params: &Value) -> Option<Value> {
     let requested = params.get("protocolVersion")?.as_str()?;
     let version = if PROTOCOL_VERSIONS.contains(&requested) {
         requested
     } else {
-        DEFAULT_PROTOCOL_VERSION
+        LATEST_PROTOCOL_VERSION
     };
     Some(json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "laine", "version": env!("CARGO_PKG_VERSION")}
+        "serverInfo": {"name": "laine", "version": env!("CARGO_PKG_VERSION")},
+        "instructions": INSTRUCTIONS
     }))
 }
 
@@ -551,6 +595,42 @@ impl Selection {
         )
     }
 
+    // Name the configuration that failed to parse and the position, never its text. The path is
+    // written as the client gave it where possible.
+    fn broken_config(&self, defaults: &ServerDefaults) -> Option<String> {
+        let path = match self.target(defaults) {
+            (Some(config), _) => config,
+            (None, Some(name)) => {
+                WorkspaceRegistry::load_from_path(&WorkspaceRegistry::default_path().ok()?)
+                    .ok()?
+                    .workspaces
+                    .remove(name)?
+            }
+            (None, None) => {
+                let nearest = |cwd: &Path| {
+                    cwd.ancestors()
+                        .map(|dir| dir.join("laine.toml"))
+                        .find(|path| path.symlink_metadata().is_ok())
+                };
+                let found = nearest(&self.cwd().ok()?)?;
+                let given = self.cwd.as_deref().unwrap_or_else(|| Path::new("."));
+                path::absolute(given)
+                    .ok()
+                    .and_then(|cwd| nearest(&cwd))
+                    .filter(|given| {
+                        normalize_absolute_path(given) == normalize_absolute_path(&found)
+                    })
+                    .unwrap_or(found)
+            }
+        };
+        match WorkspaceConfig::load_from_path(&path) {
+            Err(LaineError::ConfigParse(error)) => {
+                Some(format!("{}: {}", path.display(), toml_position(&error)))
+            }
+            _ => None,
+        }
+    }
+
     // Select the directory to use for workspace discovery, absolute so ancestors are complete.
     fn cwd(&self) -> Result<PathBuf> {
         let cwd = self.cwd.clone().map_or_else(
@@ -589,7 +669,7 @@ impl Selection {
         }
         match resolve_context_from_cwd(&cwd, None, None, None, &registry) {
             Ok(context) => ResolvedPolicy::load(&context.config_path),
-            Err(LaineError::ConfigInvalid(_)) => {
+            Err(LaineError::ConfigInvalid(_) | LaineError::ProducerSelection { .. }) => {
                 let ancestor = cwd
                     .ancestors()
                     .skip(1)
@@ -834,7 +914,11 @@ fn explain_policy(args: ExplainArgs, defaults: &ServerDefaults) -> Result<Value>
 
 // Explain the disposition of findings retained by the engine's ignore filter.
 fn policy_evaluation(report: &AnalysisReport, policy: &PolicyConfig) -> Value {
-    let evaluation = evaluate_policy(report, policy);
+    // The analysis already decided, knowing what it could not read.
+    let evaluation = report
+        .policy
+        .clone()
+        .unwrap_or_else(|| evaluate_policy(report, policy));
     let threshold = json!(policy.fail_on);
     let decisions: Vec<_> = report.findings.iter().map(|finding| {
         let endpoint = finding.change.endpoint();
@@ -926,11 +1010,11 @@ fn discover(selection: &Selection, defaults: &ServerDefaults) -> Value {
     let resolved = match resolution {
         Ok(workspace) => describe_workspace(&workspace),
         Err(error) => {
-            let (code, _, message) = classify_laine_error("Analysis", &error);
+            let (code, _, message) = describe_error("Analysis", &error, selection, defaults);
             // `ConfigInvalid` is Laine's own diagnostic; other errors may quote file contents.
             let reason = match &error {
                 LaineError::ConfigInvalid(detail) => detail.as_str(),
-                _ => message,
+                _ => &message,
             };
             json!({
                 "mode": "none",

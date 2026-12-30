@@ -32,7 +32,7 @@ use laine_core::openapi::{
 use laine_core::php_consumer::{
     PhpConfigMap, PhpExtractContext, PhpFileExtraction, extract_php_config_file, extract_php_file,
 };
-use laine_core::policy::{evaluate_policy, filter_ignored_findings};
+use laine_core::policy::{PolicyEvaluation, evaluate_policy, filter_ignored_findings};
 use laine_core::request::HttpRequestEvidence;
 use laine_core::routes::{
     ExtractedRoute, RouteExtraction, detect_openapi_discrepancies, diff_routes,
@@ -41,7 +41,7 @@ use laine_core::routes::{
 use laine_core::workspace::{
     CatalogRoutes, ClientAmbiguity, EphemeralWorkspaceKind, InferenceRevisions, NativeBase,
     NativeCall, ResolvedTarget, ResolvedWorkspace, WorkspaceRegistry, WorkspaceSource,
-    normalize_absolute_path, resolve_target_at, workspace_service_path,
+    normalize_absolute_path, producer_selection_error, resolve_target_at, workspace_service_path,
 };
 use laine_py::routes::flask_unresolved_mounts;
 use laine_py::{
@@ -661,7 +661,24 @@ fn missing_producer_error(workspace: &ResolvedWorkspace, target_repo: &str) -> L
                 .join("\n"),
         );
     }
-    LaineError::ConfigInvalid(message)
+    producer_selection_error(&workspace.config, message)
+}
+
+// A passing result is not a clean one when no repository but the producer's was read.
+fn evaluate_workspace_policy(
+    report: &AnalysisReport,
+    workspace: &ResolvedWorkspace,
+) -> PolicyEvaluation {
+    let mut policy = evaluate_policy(report, &workspace.config.policy);
+    if !policy.should_fail
+        && !report.findings.is_empty()
+        && workspace.source.is_ephemeral()
+        && workspace.config.services.len() == 1
+    {
+        policy.reason =
+            "Breaking change found, but consumers in other repositories were not checked".into();
+    }
+    policy
 }
 
 /// Runs an impact analysis on an already resolved (file-backed or ephemeral) workspace.
@@ -878,7 +895,7 @@ pub fn run_analysis_resolved(
         consumers,
     });
     report.diagnostics = diagnostics;
-    let policy = evaluate_policy(&report, &config.policy);
+    let policy = evaluate_workspace_policy(&report, workspace);
     report.exit_code = Some(policy.exit_code);
     report.policy = Some(policy);
     report.workspace = Some(workspace_identity(workspace, include_repo_roots));
@@ -1163,7 +1180,7 @@ pub fn run_simulation_resolved(
         consumers,
     });
     report.diagnostics = diagnostics;
-    let policy = evaluate_policy(&report, &config.policy);
+    let policy = evaluate_workspace_policy(&report, workspace);
     report.exit_code = Some(policy.exit_code);
     report.policy = Some(policy);
     report.workspace = Some(workspace_identity(workspace, include_repo_roots));
