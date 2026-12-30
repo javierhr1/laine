@@ -16,6 +16,14 @@ pub enum LaineError {
     #[error("Invalid configuration: {0}")]
     ConfigInvalid(String),
 
+    /// No single API producer could be selected and there are several to choose from. Each
+    /// interface names them with its own flag or argument.
+    #[error("Invalid configuration: {message}")]
+    ProducerSelection {
+        message: String,
+        producers: Vec<String>,
+    },
+
     #[error("Git command failed ({command}): {message}")]
     Git { command: String, message: String },
 
@@ -30,7 +38,8 @@ pub type Result<T> = std::result::Result<T, LaineError>;
 
 // The TOML parser's message quotes the offending line, which may hold secrets, so only the
 // position it reports is shown.
-fn toml_position(error: &toml::de::Error) -> String {
+/// The line and column of a TOML error, without the source text.
+pub fn toml_position(error: &toml::de::Error) -> String {
     let text = error.to_string();
     match text.lines().next() {
         Some(line) if line.starts_with("TOML parse error at line ") => line.to_owned(),

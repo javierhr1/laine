@@ -122,6 +122,8 @@ Add to `~/.copilot/mcp-config.json` (user) or `.mcp.json` (workspace root):
 
 Give agents [`skills/laine/SKILL.md`](./skills/laine/SKILL.md) as their playbook; see [docs/mcp.md](./docs/mcp.md) for all tools and options.
 
+To install the skill for all your projects, copy the `skills/laine` folder to `~/.claude/skills/` (Claude Code) or `~/.agents/skills/` (Codex).
+
 ## Check every pull request automatically
 
 The composite GitHub Action posts or updates one sticky PR comment (with `--no-snippets`) and exits `2` when breaking changes violate `[policy]`:

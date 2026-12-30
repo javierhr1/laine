@@ -175,7 +175,8 @@ fn negotiates_mcp_and_lists_read_only_tools() {
         ("2025-06-18", "2025-06-18"),
         ("2025-03-26", "2025-03-26"),
         ("2024-11-05", "2024-11-05"),
-        ("2099-01-01", "2025-03-26"),
+        ("2099-01-01", "2025-06-18"),
+        ("2025-11-25", "2025-06-18"),
     ] {
         let response = mcp.request(
             json!(offered),
@@ -191,6 +192,21 @@ fn negotiates_mcp_and_lists_read_only_tools() {
             response["result"]["serverInfo"],
             json!({"name": "laine", "version": env!("CARGO_PKG_VERSION")})
         );
+        let instructions = response["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default();
+        for expected in [
+            "other repositories",
+            "laine_analyze",
+            "laine_simulate_change",
+            "laine_consumers",
+            "do not call the change safe",
+        ] {
+            assert!(
+                instructions.contains(expected),
+                "{expected}: {instructions}"
+            );
+        }
     }
 
     mcp.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
@@ -220,7 +236,11 @@ fn negotiates_mcp_and_lists_read_only_tools() {
                 "openWorldHint": false
             })
         );
-        assert!(!tool["description"].as_str().unwrap().is_empty());
+        let description = tool["description"].as_str().unwrap();
+        assert!(!description.is_empty());
+        if ["laine_analyze", "laine_simulate_change"].contains(&name) {
+            assert!(description.contains("Use it "), "{description}");
+        }
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
@@ -453,6 +473,14 @@ fn reports_protocol_and_runtime_errors_without_echoing_raw_input() {
     command.args(["mcp", "--config"]).arg(&config);
     let mut mcp = McpClient::start(command);
 
+    // Blank lines are not messages, so the next response belongs to the next request.
+    mcp.send("");
+    mcp.send(" \t ");
+    assert_eq!(
+        mcp.request(json!(2), "ping", json!({}))["result"],
+        json!({})
+    );
+
     mcp.send("{ not JSON");
     let parse_error = mcp.receive();
     assert_eq!(parse_error["error"]["code"], -32700);
@@ -505,7 +533,19 @@ fn reports_protocol_and_runtime_errors_without_echoing_raw_input() {
     let reply = mcp.call("laine_analyze", json!({"repo": PRODUCER}));
     let result = &reply["result"];
     assert_eq!(result["isError"], true);
-    assert_eq!(result["structuredContent"], cli_json(cli, 1));
+    // Only the message differs from the CLI report: it says where the file is broken.
+    let mut expected = cli_json(cli, 1);
+    let actual = result["structuredContent"]["diagnostics"][0]["message"]
+        .as_str()
+        .unwrap();
+    let prefix = format!(
+        "The workspace TOML could not be parsed. {}: TOML parse error at line 1, column ",
+        config.display()
+    );
+    assert!(actual.starts_with(&prefix), "{actual}");
+    assert_eq!(result["content"][0]["text"], actual);
+    expected["diagnostics"][0]["message"] = json!(actual);
+    assert_eq!(result["structuredContent"], expected);
     assert_eq!(
         result["structuredContent"]["diagnostics"][0]["code"],
         "invalid_config_syntax"
@@ -1383,13 +1423,172 @@ fn every_tool_says_that_only_one_repository_was_read() {
                 let report = success(&response);
                 assert_eq!(report["coverage"]["complete"], false, "{tool}");
                 assert_eq!(response.to_string().matches(notice).count(), 2, "{tool}");
+                if tool != "laine_consumers" {
+                    assert_eq!(report["policy"]["reason"], UNCHECKED, "{tool}");
+                    assert_eq!(report["policy"]["should_fail"], false, "{tool}");
+                    assert_eq!(report["exit_code"], 0, "{tool}");
+                    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+                    assert!(text.contains(UNCHECKED), "{tool}: {text}");
+                    assert!(!text.contains(NO_VIOLATIONS), "{tool}: {text}");
+                }
             }
             let response = mcp.call("laine_explain_policy", diff.clone());
             let evaluation = &success(&response)["evaluation"];
             assert_eq!(evaluation["coverage_complete"], false);
             assert_eq!(evaluation["exit_code"], 0);
+            assert_eq!(evaluation["reason"], UNCHECKED);
             assert_eq!(response.to_string().matches(notice).count(), 1);
         }
+    }
+    mcp.finish();
+
+    for format in ["terminal", "markdown", "json"] {
+        let output = temp
+            .command()
+            .current_dir(&api)
+            .args(["check", "--no-cache", "--format", format])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(UNCHECKED), "{format}: {text}");
+        assert!(!text.contains(NO_VIOLATIONS), "{format}: {text}");
+    }
+}
+
+const NO_VIOLATIONS: &str = "No policy violations detected";
+const UNCHECKED: &str =
+    "Breaking change found, but consumers in other repositories were not checked";
+
+#[test]
+fn keeps_the_policy_text_when_other_repositories_were_read_or_nothing_broke() {
+    let temp = TestDirectory::new();
+    let projects = temp.0.join("projects");
+    let api = projects.join("api");
+    init_repo(&api, &[("openapi.yaml", ORDERS_SPEC)]);
+    let mut mcp = start_no_cache(&temp);
+
+    // Only one repository, but no breaking change.
+    let response = mcp.call("laine_analyze", json!({"cwd": api}));
+    assert_eq!(success(&response)["policy"]["reason"], NO_VIOLATIONS);
+
+    // A breaking change that another repository was read for.
+    init_repo(&projects.join("web"), &[("src/client.ts", ORDERS_CALLER)]);
+    fs::write(
+        api.join("openapi.yaml"),
+        ORDERS_SPEC.replace("  /health:", "  /status:"),
+    )
+    .unwrap();
+    let response = mcp.call("laine_analyze", json!({"cwd": projects, "repo": "api"}));
+    let report = success(&response);
+    assert_eq!(
+        report["findings"].as_array().unwrap().len(),
+        1,
+        "{report:#}"
+    );
+    assert_eq!(report["policy"]["reason"], NO_VIOLATIONS);
+    mcp.finish();
+}
+
+#[test]
+fn names_the_producers_and_the_argument_that_selects_one() {
+    let temp = TestDirectory::new();
+    let projects = temp.0.join("projects");
+    init_repo(
+        &projects.join("orders-api"),
+        &[("openapi.yaml", ORDERS_SPEC)],
+    );
+    init_repo(
+        &projects.join("parcel-api"),
+        &[("openapi.yaml", PARCEL_OPENAPI)],
+    );
+    init_repo(&projects.join("web"), &[("src/client.ts", ORDERS_CALLER)]);
+    let config = temp.0.join("explicit.toml");
+    let service = |name: &str, extra: &str| {
+        format!("\n[[services]]\nname = \"{name}\"\npath = \"projects/{name}\"\n{extra}")
+    };
+    let openapi = "openapi = \"openapi.yaml\"\n";
+    fs::write(
+        &config,
+        format!(
+            "version = 1\n{}{}{}",
+            service("orders-api", openapi),
+            service("parcel-api", openapi),
+            service("web", "")
+        ),
+    )
+    .unwrap();
+    let mut mcp = start_no_cache(&temp);
+
+    let zero_config = json!({"cwd": projects});
+    let explicit = json!({"cwd": temp.0, "config": config});
+    let unknown = json!({"cwd": projects, "repo": "missing"});
+    let not_a_producer = json!({"cwd": temp.0, "config": config, "repo": "web"});
+    for (tool, argument, selection) in [
+        ("laine_analyze", "repo", &zero_config),
+        ("laine_analyze", "repo", &explicit),
+        ("laine_analyze", "repo", &unknown),
+        ("laine_analyze", "repo", &not_a_producer),
+        ("laine_consumers", "service", &zero_config),
+        ("laine_consumers", "service", &explicit),
+        ("laine_simulate_change", "service", &zero_config),
+        ("laine_simulate_change", "service", &explicit),
+    ] {
+        let mut arguments = selection.clone();
+        if tool != "laine_analyze" {
+            arguments["method"] = json!("GET");
+            arguments["path"] = json!("/orders");
+        }
+        if tool == "laine_simulate_change" {
+            arguments["change"] = json!("remove-endpoint");
+        }
+        let response = mcp.call(tool, arguments);
+        let result = &response["result"];
+        assert_eq!(result["isError"], true, "{response:#}");
+        let expected = format!(
+            "Several services publish an API (orders-api, parcel-api). Pass one of them in the `{argument}` argument."
+        );
+        assert_eq!(result["content"][0]["text"], expected, "{tool} {selection}");
+        let diagnostic = &result["structuredContent"]["diagnostics"][0];
+        assert_eq!(diagnostic["message"], expected);
+        assert_eq!(diagnostic["code"], "invalid_workspace_config");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn locates_a_broken_config_without_quoting_it() {
+    let temp = TestDirectory::new();
+    let project = temp.0.join("project");
+    let docs = project.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    let config = project.join("laine.toml");
+    fs::write(&config, "version = 1\nname = private-marker\n").unwrap();
+    let mut mcp = start_no_cache(&temp);
+    let expected = format!("{}: TOML parse error at line 2, column 8", config.display());
+    let endpoint = json!({"cwd": docs, "method": "GET", "path": "/x"});
+    let mut change = endpoint.clone();
+    change["change"] = json!("remove-endpoint");
+    for (tool, arguments) in [
+        ("laine_analyze", json!({"cwd": docs})),
+        ("laine_consumers", endpoint),
+        ("laine_simulate_change", change),
+        ("laine_explain_policy", json!({"cwd": docs})),
+        ("laine_workspace_discover", json!({"cwd": docs})),
+        (
+            "laine_analyze",
+            json!({"cwd": project, "config": "laine.toml"}),
+        ),
+    ] {
+        let response = mcp.call(tool, arguments);
+        let message = if tool == "laine_workspace_discover" {
+            &success(&response)["resolved"]["reason"]
+        } else {
+            &response["result"]["structuredContent"]["diagnostics"][0]["message"]
+        };
+        let message = message.as_str().unwrap();
+        assert!(message.contains(&expected), "{tool}: {message}");
+        assert!(!response.to_string().contains("private-marker"), "{tool}");
     }
     mcp.finish();
 }

@@ -1246,6 +1246,24 @@ pub fn is_coverage_notice(text: &str) -> bool {
     .contains(&text)
 }
 
+/// The error for a request that did not select one API producer. It keeps the candidates when
+/// there are several.
+pub fn producer_selection_error(config: &WorkspaceConfig, message: String) -> LaineError {
+    let producers: BTreeSet<_> = config
+        .services
+        .iter()
+        .filter(|service| service.openapi.is_some() || service.routes.is_some())
+        .map(|service| service.name.clone())
+        .collect();
+    if producers.len() < 2 {
+        return LaineError::ConfigInvalid(message);
+    }
+    LaineError::ProducerSelection {
+        message,
+        producers: producers.into_iter().collect(),
+    }
+}
+
 // Marks a call through a wrapper until its producer is known. No repository name has a slash.
 const WRAPPER_TARGET: &str = "/";
 
@@ -2447,12 +2465,13 @@ pub fn resolve_target_at<R: Into<CatalogRoutes>>(
     if let Some(cfg_path) = nearest_ancestor_cfg {
         let cfg = WorkspaceConfig::load_from_path(&cfg_path)?;
         let services: Vec<&str> = cfg.services.iter().map(|s| s.name.as_str()).collect();
-        return Err(LaineError::ConfigInvalid(format!(
+        let message = format!(
             "found {} but current directory {} does not match any configured service (available: {}; pass `--repo <name>`)",
             cfg_path.display(),
             cwd_abs.display(),
             services.join(", ")
-        )));
+        );
+        return Err(producer_selection_error(&cfg, message));
     }
 
     // 5 & 6. Ephemeral single-repo, then guarded ephemeral multi-repo.
@@ -2625,11 +2644,12 @@ fn select_ephemeral_target_repo(
                     .iter()
                     .map(|s| s.name.as_str())
                     .collect();
-                return Err(LaineError::ConfigInvalid(format!(
+                let message = format!(
                     "service '{req}' not found in ephemeral multi-repo workspace at {} (detected: {})",
                     workspace.config_dir.display(),
                     available.join(", ")
-                )));
+                );
+                return Err(producer_selection_error(&workspace.config, message));
             }
 
             let producers: Vec<&str> = workspace
@@ -2641,11 +2661,14 @@ fn select_ephemeral_target_repo(
                 .collect();
             match producers.as_slice() {
                 [only] => Ok((*only).to_owned()),
-                [_, _, ..] => Err(LaineError::ConfigInvalid(format!(
-                    "multiple API producers detected in {} ({}); disambiguate with `--repo <name>` or `--service <name>`",
-                    workspace.config_dir.display(),
-                    producers.join(", ")
-                ))),
+                [_, _, ..] => Err(producer_selection_error(
+                    &workspace.config,
+                    format!(
+                        "multiple API producers detected in {} ({}); disambiguate with `--repo <name>` or `--service <name>`",
+                        workspace.config_dir.display(),
+                        producers.join(", ")
+                    ),
+                )),
                 [] => {
                     if let [only] = workspace.config.services.as_slice() {
                         return Ok(only.name.clone());
@@ -2678,18 +2701,16 @@ fn require_repo_in_config(
     explicit_repo: Option<&str>,
 ) -> Result<String> {
     resolve_repo_in_config(config_path, config, cwd_abs, explicit_repo)?.ok_or_else(|| {
-        if let Some(repo) = explicit_repo {
-            LaineError::ConfigInvalid(format!(
-                "service '{repo}' not found in {}",
-                config_path.display()
-            ))
+        let message = if let Some(repo) = explicit_repo {
+            format!("service '{repo}' not found in {}", config_path.display())
         } else {
-            LaineError::ConfigInvalid(format!(
+            format!(
                 "current directory {} is not inside any service declared in {}",
                 cwd_abs.display(),
                 config_path.display(),
-            ))
-        }
+            )
+        };
+        producer_selection_error(config, message)
     })
 }
 
@@ -2728,12 +2749,13 @@ fn resolve_repo_in_config(
     }
 
     if best_matches.len() > 1 {
-        return Err(LaineError::ConfigInvalid(format!(
+        let message = format!(
             "current directory {} matches multiple services ({}) in {}; disambiguate with '--repo <name>'",
             cwd_abs.display(),
             best_matches.join(", "),
             config_path.display(),
-        )));
+        );
+        return Err(producer_selection_error(config, message));
     }
     Ok(best_matches.first().map(|name| (*name).to_owned()))
 }

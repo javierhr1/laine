@@ -35,12 +35,16 @@ pub fn classify_laine_error(
             "repair_workspace_toml",
             "The workspace TOML could not be parsed.",
         ),
-        LaineError::ConfigInvalid(_) if matches!(command, "Consumers" | "Simulate") => (
-            "invalid_workspace_config",
-            "check_workspace_selection",
-            "Verify the workspace configuration and choose a configured producer with --service.",
-        ),
-        LaineError::ConfigInvalid(_) => (
+        LaineError::ConfigInvalid(_) | LaineError::ProducerSelection { .. }
+            if matches!(command, "Consumers" | "Simulate") =>
+        {
+            (
+                "invalid_workspace_config",
+                "check_workspace_selection",
+                "Verify the workspace configuration and choose a configured producer with --service.",
+            )
+        }
+        LaineError::ConfigInvalid(_) | LaineError::ProducerSelection { .. } => (
             "invalid_workspace_config",
             "check_workspace_selection",
             "Verify the workspace configuration and choose a configured producer with --repo.",

@@ -21,6 +21,10 @@ Use an absolute executable path if the client cannot find `laine` on its PATH. T
 
 An explicit tool `config` or `workspace` overrides the server's selection for that call. When both are supplied, `config` takes precedence. For validation, the workspace selector is called `name`. Relative tool config paths are resolved from the supplied tool `cwd` or the server's current directory. Startup config paths are relative to the server's current directory.
 
+The `initialize` reply carries `instructions` that tell the agent to check with Laine before judging an API change. A client that asks for an unsupported protocol version is offered `2025-06-18`.
+
+The [agent skill](../skills/laine/SKILL.md) is optional. Copy the `skills/laine` folder to `~/.claude/skills/` or `.claude/skills/` for [Claude Code](https://code.claude.com/docs/en/skills), or to `~/.agents/skills/` or `.agents/skills/` for [Codex](https://learn.chatgpt.com/docs/build-skills).
+
 ## Zero-config workspace discovery
 
 When neither `config` nor `workspace` is provided, Laine resolves the workspace in the following order:
@@ -35,7 +39,7 @@ Zero-config inference reads the Git revisions the request asks for: producer sou
 
 The multi-repo scan is one level deep, does not follow directory symlinks, and skips hidden, `node_modules`, `target`, `vendor`, `dist`, and `build` directories. It stops with an error above 256 directory entries or 32 repositories. Filesystem roots, the home directory, the temporary directory itself, and operating system directories are never scanned.
 
-Without a `laine.toml`, some consumers may be missing. In both ephemeral modes, every report that depends on finding consumers sets `coverage.complete` to `false` and says why in one diagnostic, even when it finds no consumer. The text depends on what was read: only the current repository (single-repo), the only repository found in the folder, or several repositories whose consumers were inferred. `laine_explain_policy` says it in a `Warning:` text block, and SARIF output in a tool notification. This notice does not change the exit code. Declare the services and their `[[clients]]` in a `laine.toml` for a definite result.
+Without a `laine.toml`, some consumers may be missing. In both ephemeral modes, every report that depends on finding consumers sets `coverage.complete` to `false` and says why in one diagnostic, even when it finds no consumer. The text depends on what was read: only the current repository (single-repo), the only repository found in the folder, or several repositories whose consumers were inferred. `laine_explain_policy` says it in a `Warning:` text block, and SARIF output in a tool notification. This notice does not change the exit code. When only one repository was read and a report with breaking changes passes, the policy reason says that consumers in other repositories were not checked. Declare the services and their `[[clients]]` in a `laine.toml` for a definite result.
 
 Every repository can be a consumer, including one that publishes an API. Its calls to its own API are not reported as consumers. Laine attributes each call separately:
 
@@ -145,7 +149,7 @@ The simulation tool advertises `readOnlyHint: true`, `destructiveHint: false`, `
 
 For policy explanations, `endpoint_check.matched_patterns` lists every matching ignore rule in configuration order. With a diff, `evaluation.finding_decisions` covers the findings retained by the engine after applying ignore rules. In zero-config mode, `laine_explain_policy` reports the built-in policy (`fail_on: HIGH`), describes the source in `config_path` as `ephemeral (single-repo): <root>` or `ephemeral (multi-repo): <root>`, and adds `"ephemeral": true`.
 
-Each tool returns a text summary in `content` and a machine-readable report in `structuredContent`. An analysis with `exit_code: 2` and `policy.should_fail: true` is a completed analysis and has `isError: false`. Validation findings also remain in a completed validation report, including when `valid` is false. Runtime failures that prevent a report have `isError: true` and use Laine's structured CLI diagnostics. Invalid tool names or input arguments produce JSON-RPC errors.
+Each tool returns a text summary in `content` and a machine-readable report in `structuredContent`. An analysis with `exit_code: 2` and `policy.should_fail: true` is a completed analysis and has `isError: false`. Validation findings also remain in a completed validation report, including when `valid` is false. Runtime failures that prevent a report have `isError: true` and use Laine's structured CLI diagnostics. Two messages say more than the CLI's JSON report does: when several services publish an API, it names them and the `repo` or `service` argument that selects one; when a workspace TOML cannot be parsed, it gives the file, line and column, without quoting the file. Invalid tool names or input arguments produce JSON-RPC errors.
 
 ## Cache and source evidence
 
