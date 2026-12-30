@@ -1,0 +1,217 @@
+name: Verify published installs
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (defaults to the latest release)
+        type: string
+  pull_request:
+    paths: [.github/workflows/verify-install.yml]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: Resolve published release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+      latest: ${{ steps.select.outputs.latest }}
+    steps:
+      - name: Select a published tag
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          latest=$(gh release view --repo javierhr1/laine --json tagName --jq .tagName)
+          tag=${REQUESTED_TAG:-$latest}
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::Choose a published release tag in vX.Y.Z format.'
+            exit 1
+          fi
+          if [[ $(gh release view "$tag" --repo javierhr1/laine --json isDraft --jq .isDraft) != false ]]; then
+            echo "::error::Release $tag is not published."
+            exit 1
+          fi
+          printf 'tag=%s\nlatest=%s\n' "$tag" "$latest" >> "$GITHUB_OUTPUT"
+          echo "Selected published release $tag."
+          [[ "$tag" == "$latest" ]] || echo "::notice::Skipping Scoop and Homebrew for $tag because the manifests track the latest release ($latest)."
+
+  scoop:
+    name: Scoop (Windows)
+    needs: release
+    if: needs.release.outputs.tag == needs.release.outputs.latest
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install Scoop and install Laine from the documented bucket
+        shell: pwsh
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          & ([scriptblock]::Create((Invoke-RestMethod https://get.scoop.sh))) -RunAsAdmin
+          scoop bucket add laine https://github.com/javierhr1/laine
+          if ($LASTEXITCODE -ne 0) { throw 'Scoop bucket add failed.' }
+          scoop install laine/laine
+          if ($LASTEXITCODE -ne 0) { throw 'Scoop install failed.' }
+
+          $actual = laine --version
+          $expected = 'laine ' + $env:TAG.Substring(1)
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+            throw "Expected $expected, got $actual."
+          }
+          $prefix = scoop prefix laine
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $prefix 'THIRD-PARTY-LICENSES') -PathType Leaf)) {
+            throw 'Scoop installation is missing THIRD-PARTY-LICENSES.'
+          }
+          Write-Output "Installed $actual with THIRD-PARTY-LICENSES."
+
+  homebrew:
+    name: Homebrew (${{ matrix.os }})
+    needs: release
+    if: needs.release.outputs.tag == needs.release.outputs.latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - name: Install and test Laine from the documented tap
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          brew tap javierhr1/laine https://github.com/javierhr1/laine
+          brew install javierhr1/laine/laine
+          actual=$(laine --version)
+          if [[ "$actual" != "laine ${TAG#v}" ]]; then
+            echo "::error::Expected laine ${TAG#v}, got $actual."
+            exit 1
+          fi
+          brew test javierhr1/laine/laine
+          test -f "$(brew --prefix javierhr1/laine/laine)/share/laine/THIRD-PARTY-LICENSES"
+          echo "Installed $actual with THIRD-PARTY-LICENSES."
+
+  composite:
+    name: Composite action (${{ matrix.os }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      # A remote uses ref is static. For other tags, run the published action via a local checkout.
+      - name: Check out the selected action tag
+        if: needs.release.outputs.tag != 'v0.3.0'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: javierhr1/laine
+          ref: refs/tags/${{ needs.release.outputs.tag }}
+          path: released-action
+          persist-credentials: false
+
+      - name: Create a breaking API change and a consumer
+        run: |
+          # Commit the producer snapshots and consumer source with a synthetic identity.
+          commit() {
+            git -C "$1" add .
+            git -C "$1" -c user.name=CI -c user.email=ci@example.invalid commit -qm "$2"
+          }
+          git init -q -b main orders-api
+          git init -q -b main billing-api
+          cat > orders-api/openapi.yaml <<'YAML'
+          openapi: 3.0.3
+          info: { title: Orders API, version: 1.0.0 }
+          paths:
+            /orders/{id}:
+              get:
+                responses:
+                  '200':
+                    description: Order
+                    content:
+                      application/json:
+                        schema: { type: object, properties: { id: { type: string }, total: { type: number } } }
+          YAML
+          commit orders-api 'Add order response'
+          git -C orders-api checkout -qb breaking
+          sed 's/, total: { type: number }//' orders-api/openapi.yaml > updated.yaml
+          mv updated.yaml orders-api/openapi.yaml
+          commit orders-api 'Remove total from response'
+
+          cat > billing-api/invoice.ts <<'TS'
+          export async function invoiceAmount(id: string): Promise<number> {
+            const response = await fetch(`http://orders-api/orders/${id}`);
+            const order = await response.json();
+            return order.total;
+          }
+          TS
+          commit billing-api 'Read order total'
+          cat > laine.toml <<'TOML'
+          version = 1
+          policy = { fail_on = "high" }
+          services = [
+            { name = "orders-api", path = "./orders-api", openapi = "openapi.yaml", base_urls = ["http://orders-api"] },
+            { name = "billing-api", path = "./billing-api" },
+          ]
+          TOML
+
+      - name: Run the published action by its release commit
+        if: needs.release.outputs.tag == 'v0.3.0'
+        id: pinned
+        continue-on-error: true
+        uses: javierhr1/laine@057d34a0e7dd89aad91f42f0b547b041623b85ba # v0.3.0
+        with: &analysis-inputs
+          repo: orders-api
+          base: main
+          head: breaking
+          comment-pr: 'false'
+          laine-version: ${{ needs.release.outputs.tag }}
+
+      - name: Run the action from the selected tag checkout
+        if: needs.release.outputs.tag != 'v0.3.0'
+        id: checked-out
+        continue-on-error: true
+        uses: ./released-action
+        with: *analysis-inputs
+
+      - name: Verify the prebuilt binary, consumer evidence and policy exit
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          PINNED_OUTCOME: ${{ steps.pinned.outcome }}
+          CHECKED_OUT_OUTCOME: ${{ steps.checked-out.outcome }}
+          EXIT_CODE: ${{ steps.pinned.outputs.exit-code || steps.checked-out.outputs.exit-code }}
+          REPORT: ${{ steps.pinned.outputs.report-path || steps.checked-out.outputs.report-path }}
+        run: |
+          if [[ "$EXIT_CODE" != 2 || ( "$PINNED_OUTCOME" != failure && "$CHECKED_OUT_OUTCOME" != failure ) ]]; then
+            echo "::error::Expected the action to fail with policy exit code 2, got '${EXIT_CODE}'."
+            exit 1
+          fi
+          grep -E 'billing-api.*invoice\.ts' "$REPORT"
+          binary=$(command -v laine)
+          # The release installer keeps the archive beside the bin directory it adds to PATH.
+          temp=$RUNNER_TEMP
+          if [[ "$RUNNER_OS" == Windows ]]; then temp=$(cygpath -u "$temp"); fi
+          shopt -s nullglob
+          archives=("$temp"/laine-release.*/laine-"$TAG"-*.{tar.gz,zip})
+          actual=$(laine --version)
+          if [[ ${#archives[@]} != 1 || "${actual%$'\r'}" != "laine ${TAG#v}" ]] ||
+             [[ ! -s "${archives[0]}" || ! "${binary%/*}" -ef "${archives[0]%/*}/bin" ]]; then
+            echo "::error::Could not verify the prebuilt release archive and laine ${TAG#v}."
+            exit 1
+          fi
+          archive=${archives[0]}
+          echo "Installed $actual from ${archive##*/}. Confirmed billing-api and exit code $EXIT_CODE."

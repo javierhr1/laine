@@ -8,7 +8,8 @@ Push a branch with the proposed version and run `gh workflow run release.yml --r
 
 1. Land the release preparation on `main` after CI and rehearsal pass. Check that the workspace version, lockfile, and `THIRD-PARTY-LICENSES` are current. The pinned license check is `bash .github/scripts/check_licenses.sh`.
 2. From the exact reviewed commit on `main`, create and push an annotated tag matching the workspace version, such as `v0.3.0`. The tag ruleset makes this ref immutable.
-3. Watch the Release workflow. Verify that GitHub Releases has the three archives, their checksum sidecars, and `SHA256SUMS.txt`. Confirm the Scoop and Homebrew files reach `main` and test both installs.
+3. Watch the Release workflow. Verify that GitHub Releases has the three archives, their checksum sidecars, and `SHA256SUMS.txt`. Confirm the Scoop and Homebrew files reach `main`.
+4. Run `gh workflow run verify-install.yml` to test Scoop, Homebrew, and the composite action against the latest release. Add `-f tag=vX.Y.Z` to select a release. Older tags run only the composite action checks.
 
 ## Recover
 
