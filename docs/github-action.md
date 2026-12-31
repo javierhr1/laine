@@ -65,7 +65,7 @@ jobs:
           TOML
 
       - name: Run Laine impact analysis
-        uses: javierhr1/laine@main
+        uses: javierhr1/laine@v0.3.0
         with:
           config: laine.toml
           repo: orders-api
@@ -73,10 +73,10 @@ jobs:
           head: ${{ github.event.pull_request.head.sha }}
           format: markdown
           comment-pr: "true"
-          laine-version: source
+          laine-version: v0.3.0
 ```
 
-`fetch-depth: 0` is required on the producer checkout so both `base` and `head` commits exist locally. To use a published release, pin the Action to that release tag and set `laine-version` to the same tag to download the prebuilt binary instead of compiling with Cargo.
+`fetch-depth: 0` is required on the producer checkout so both `base` and `head` commits exist locally. Keep the Action ref and `laine-version` on the same published release tag to download the prebuilt binary. Set `laine-version: source` to compile with Cargo if no compatible binary is on `PATH`.
 
 See [Configuration Reference](./configuration.md) for all `laine.toml` options, including `fail_on` defaults.
 
@@ -126,7 +126,7 @@ To upload SARIF from the workflow above, grant `security-events: write` (and `ac
 ```yaml
       - name: Run Laine impact analysis
         id: laine
-        uses: javierhr1/laine@main
+        uses: javierhr1/laine@v0.3.0
         with:
           config: laine.toml
           repo: orders-api
@@ -134,7 +134,7 @@ To upload SARIF from the workflow above, grant `security-events: write` (and `ac
           head: ${{ github.event.pull_request.head.sha }}
           format: sarif
           comment-pr: "false"
-          laine-version: source
+          laine-version: v0.3.0
 
       - name: Upload Laine SARIF
         if: ${{ !cancelled() && (steps.laine.outputs.exit-code == '0' || steps.laine.outputs.exit-code == '2') }}
