@@ -418,3 +418,143 @@ path = "./nuxt-cross-file"
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+// Verify imported call results and reprojected Axios returns against a removed response field.
+#[test]
+fn tracks_imported_call_roots_and_literal_keys_end_to_end() {
+    let tmp = std::env::temp_dir().join(format!("laine-e2e-call-roots-{}", std::process::id()));
+    let api = tmp.join("producer");
+    let frontend = tmp.join("frontend");
+    init_repo(&api);
+    init_repo(&frontend);
+
+    let schema = r#"openapi: 3.0.3
+paths:
+  /orders/{id}:
+    get:
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: number }
+                  total: { type: number }
+"#;
+    fs::write(api.join("openapi.yaml"), schema).unwrap();
+    git(&api, &["add", "."]);
+    git(&api, &["commit", "-m", "add orders schema"]);
+    fs::write(
+        api.join("openapi.yaml"),
+        schema.replace("                  total: { type: number }\n", ""),
+    )
+    .unwrap();
+    git(&api, &["commit", "-am", "remove total"]);
+
+    fs::write(
+        frontend.join("service.ts"),
+        r#"
+const url = 'http://producer/orders/42';
+export async function getOrder() {
+    return (await fetch(url)).json();
+}
+export async function getViaData() {
+    return (await axios.get(url)).data;
+}
+export async function getViaBracket() {
+    return (await axios.get(url))['data'];
+}
+"#,
+    )
+    .unwrap();
+    let cases = [
+        ("direct.ts", "(await getOrder()).total;", 2),
+        ("const.ts", "const total = (await getOrder()).total;", 2),
+        ("argument.ts", "console.log((await getOrder()).total);", 2),
+        ("optional.ts", "(await getOrder())?.['total']!;", 2),
+        (
+            "asserted.ts",
+            "((await getOrder()) as {total: number})['total'];",
+            2,
+        ),
+        (
+            "bracket.ts",
+            "const order = await getOrder();\norder[`total`];",
+            3,
+        ),
+        ("multiline.ts", "(await getOrder())\n  .total;", 3),
+        ("projected.ts", "const o = await getViaData();\no.total;", 3),
+        (
+            "projected-bracket.ts",
+            "(await getViaBracket())['total'];",
+            2,
+        ),
+        (
+            "unawaited.ts",
+            "getOrder().total;\nawait getOrder()['total'];",
+            0,
+        ),
+        (
+            "dynamic.ts",
+            "const o = await getOrder();\no[key]; o[0]; o[`t_${x}`]; o['a.b']; o[''];",
+            0,
+        ),
+    ];
+    for (file, body, _) in cases {
+        let source =
+            format!("import {{ getOrder, getViaData, getViaBracket }} from './service';\n{body}");
+        fs::write(frontend.join(file), source).unwrap();
+    }
+    git(&frontend, &["add", "."]);
+    git(&frontend, &["commit", "-m", "add consumers"]);
+
+    let config_path = tmp.join("laine.toml");
+    fs::write(
+        &config_path,
+        r#"version = 1
+[[services]]
+name = "producer"
+path = "./producer"
+openapi = "openapi.yaml"
+base_urls = ["http://producer"]
+[[services]]
+name = "frontend"
+path = "./frontend"
+"#,
+    )
+    .unwrap();
+    let report = run_analysis_with_options(
+        &AnalyzeRequest {
+            config_path,
+            target_repo: "producer".into(),
+            base_rev: "HEAD~1".into(),
+            head_rev: "HEAD".into(),
+        },
+        true,
+    );
+    fs::remove_dir_all(&tmp).unwrap();
+
+    let report = report.unwrap();
+    assert_eq!(report.findings.len(), 1);
+    let finding = &report.findings[0];
+    assert!(
+        matches!(&finding.change, ContractChange::ResponseFieldRemoved { field_path, .. } if field_path == "total")
+    );
+    let mut actual: Vec<_> = finding
+        .consumers
+        .iter()
+        .map(|hit| {
+            assert_eq!(hit.confidence, Confidence::Confirmed);
+            (hit.evidence.file.as_str(), hit.evidence.line)
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected: Vec<_> = cases
+        .into_iter()
+        .filter(|(_, _, line)| *line != 0)
+        .map(|(file, _, line)| (file, line))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}

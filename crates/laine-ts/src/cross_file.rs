@@ -7,9 +7,9 @@ use laine_core::url::{matching_http_url, resolve_custom_client_url, resolve_url_
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentOperator,
-    AssignmentTarget, BindingPattern, BlockStatement, CallExpression, ChainElement, Class,
-    ClassElement, Declaration, ExportAllDeclaration, ExportDefaultDeclarationKind,
-    ExportFromDeclaration, Expression, FormalParameters, Function, FunctionBody, ImportDeclaration,
+    AssignmentTarget, BindingPattern, BlockStatement, CallExpression, Class, ClassElement,
+    Declaration, ExportAllDeclaration, ExportDefaultDeclarationKind, ExportFromDeclaration,
+    Expression, FormalParameters, Function, FunctionBody, ImportDeclaration,
     ImportDeclarationSpecifier, ImportOrExportKind, JSXAttributeItem, JSXAttributeName,
     JSXAttributeValue, JSXElementName, JSXMemberExpression, JSXMemberExpressionObject,
     JSXOpeningElement, LogicalOperator, ModuleExportName, ObjectExpression, ObjectPropertyKind,
@@ -21,6 +21,10 @@ use oxc_semantic::ScopeFlags;
 use oxc_span::{GetSpan, SourceType, Span};
 use serde::{Deserialize, Serialize};
 
+use crate::ast::{
+    MemberRoot, extract_identifier_chain, extract_member_chain, is_use_fetch_call, join_field_path,
+    mark_inner_member_spans, unwrap_expr,
+};
 use crate::extractor::{ExtractContext, options_http_method};
 use crate::module_resolver::{self, ImportedSymbol, ModuleSymbols};
 use crate::url::{ServiceEndpointMatch, resolve_url_against_services};
@@ -1535,8 +1539,10 @@ fn analyze_object_methods(
                     Expression::Identifier(id) => {
                         pending_obj_aliases.push((obj_name.to_string(), key, id.name.to_string()));
                     }
-                    Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => {
-                        if let Some((root, segs)) = extract_member_chain(&prop.value)
+                    Expression::StaticMemberExpression(_)
+                    | Expression::ComputedMemberExpression(_)
+                    | Expression::ChainExpression(_) => {
+                        if let Some((root, segs)) = extract_identifier_chain(&prop.value)
                             && env_ctx.imports.contains_key(&root)
                         {
                             let line = env_ctx.line_index.line_number(prop.span.start);
@@ -2155,8 +2161,10 @@ impl<'a> FunctionBodyAnalyzer<'a> {
                 }
                 None
             }
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => {
-                let (root, segs) = extract_member_chain(callee)?;
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::ChainExpression(_) => {
+                let (root, segs) = extract_identifier_chain(callee)?;
                 let member_tail = segs.join(".");
                 if let Some(LocalVal::ImportedRef {
                     import_local,
@@ -2221,6 +2229,7 @@ impl<'a> FunctionBodyAnalyzer<'a> {
             }
             Expression::Identifier(_)
             | Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
             | Expression::ChainExpression(_) => {
                 self.eval_delegated_callee(unwrapped, unwrapped.span())
             }
@@ -2330,10 +2339,19 @@ impl<'a> FunctionBodyAnalyzer<'a> {
             }
             Expression::CallExpression(call) => self.eval_call_expr(call),
             Expression::Identifier(ident) => self.lookup_var(ident.name.as_str()).cloned(),
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => {
-                let (root_name, segments) = extract_member_chain(unwrapped)?;
-                let root_val = self.lookup_var(&root_name)?.clone();
-                apply_member_segments_local(root_val, &segments)
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::ChainExpression(_) => {
+                // Evaluate awaited call results so their endpoint survives summary projection.
+                let chain = extract_member_chain(unwrapped)?;
+                let root_val = match chain.root {
+                    MemberRoot::Identifier(name) => self.lookup_var(name)?.clone(),
+                    MemberRoot::Call { call, awaited } if awaited || is_use_fetch_call(call) => {
+                        self.eval_call_expr(call)?
+                    }
+                    MemberRoot::Call { .. } => return None,
+                };
+                apply_member_segments_local(root_val, &chain.segments)
             }
             Expression::LogicalExpression(log)
                 if matches!(
@@ -3040,8 +3058,10 @@ impl<'a> ParamReadScanner<'a> {
         let unwrapped = unwrap_expr(expr);
         match unwrapped {
             Expression::Identifier(ident) => self.lookup(ident.name.as_str()),
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => {
-                let (root, segs) = extract_member_chain(unwrapped)?;
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::ChainExpression(_) => {
+                let (root, segs) = extract_identifier_chain(unwrapped)?;
                 let (param_index, mut prefix) = self.lookup(&root)?;
                 prefix.extend(segs);
                 Some((param_index, prefix))
@@ -3050,18 +3070,21 @@ impl<'a> ParamReadScanner<'a> {
         }
     }
 
+    // Leave rejected chains unmarked so the walk can still find a readable prefix.
     fn inspect_member_chain(&mut self, expr: &Expression<'_>) {
         let span = expr.span();
-        if !self.seen_member_starts.insert(span.start) {
+        if self.seen_member_starts.contains(&span.start) {
             return;
         }
-        if let Some((root, segs)) = extract_member_chain(expr)
-            && let Some((param_index, mut full_segs)) = self.lookup(&root)
-        {
+        let Some((root, segs)) = extract_identifier_chain(expr) else {
+            return;
+        };
+        self.seen_member_starts.insert(span.start);
+        mark_inner_member_spans(expr, &mut self.seen_member_starts);
+        if let Some((param_index, mut full_segs)) = self.lookup(&root) {
             full_segs.extend(segs);
             self.record_path_read(param_index, &full_segs, span);
         }
-        mark_inner_member_spans(expr, &mut self.seen_member_starts);
     }
 }
 
@@ -3092,7 +3115,9 @@ impl<'a> Visit<'a> for ParamReadScanner<'_> {
                 let unwrapped_init = unwrap_expr(init);
                 if matches!(
                     unwrapped_init,
-                    Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+                    Expression::StaticMemberExpression(_)
+                        | Expression::ComputedMemberExpression(_)
+                        | Expression::ChainExpression(_)
                 ) {
                     self.record_path_read(param_index, &path, unwrapped_init.span());
                     self.seen_member_starts.insert(unwrapped_init.span().start);
@@ -3114,7 +3139,9 @@ impl<'a> Visit<'a> for ParamReadScanner<'_> {
             let obj = unwrap_expr(&member.object);
             if matches!(
                 obj,
-                Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+                Expression::StaticMemberExpression(_)
+                    | Expression::ComputedMemberExpression(_)
+                    | Expression::ChainExpression(_)
             ) {
                 self.inspect_member_chain(obj);
             } else {
@@ -3127,7 +3154,9 @@ impl<'a> Visit<'a> for ParamReadScanner<'_> {
     fn visit_expression(&mut self, expr: &Expression<'a>) {
         if matches!(
             expr,
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+            Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::ChainExpression(_)
         ) {
             self.inspect_member_chain(expr);
         }
@@ -4172,8 +4201,10 @@ impl<'a> FileCrossConsumerVisitor<'a> {
         // 2. Same-file helper function that itself returns a cross-file endpoint.
         let local_key = match unwrap_expr(callee) {
             Expression::Identifier(ident) => Some(ident.name.to_string()),
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => {
-                extract_member_chain(callee).map(|(r, s)| format!("{r}.{}", s.join(".")))
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::ChainExpression(_) => {
+                extract_identifier_chain(callee).map(|(r, s)| format!("{r}.{}", s.join(".")))
             }
             _ => None,
         };
@@ -4216,8 +4247,10 @@ impl<'a> FileCrossConsumerVisitor<'a> {
                     self.resolve_import,
                 )
             }
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => {
-                let (root, segs) = extract_member_chain(callee)?;
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::ChainExpression(_) => {
+                let (root, segs) = extract_identifier_chain(callee)?;
                 let Some(ConsumerBinding::ImportedRef {
                     import_local,
                     member,
@@ -4299,6 +4332,7 @@ impl<'a> FileCrossConsumerVisitor<'a> {
             }
             Expression::Identifier(_)
             | Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
             | Expression::ChainExpression(_) => {
                 self.eval_imported_or_local_endpoint_call(unwrapped, unwrapped.span())
             }
@@ -4385,11 +4419,9 @@ impl<'a> FileCrossConsumerVisitor<'a> {
             }
             Expression::CallExpression(call) => self.resolve_call_binding(call),
             Expression::Identifier(ident) => self.lookup_var(ident.name.as_str()).cloned(),
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => {
-                let (root_name, segments) = extract_member_chain(unwrapped)?;
-                let root_binding = self.lookup_var(&root_name)?.clone();
-                self.apply_member_segments_consumer(root_binding, &segments, unwrapped.span())
-            }
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::ChainExpression(_) => self.resolve_member_binding(unwrapped),
             Expression::LogicalExpression(log)
                 if matches!(
                     log.operator,
@@ -4671,63 +4703,27 @@ impl<'a> FileCrossConsumerVisitor<'a> {
         }
     }
 
+    // Resolve literal reads through local variables and awaited endpoint-returning helpers.
+    fn resolve_member_binding(&mut self, expr: &Expression<'_>) -> Option<ConsumerBinding> {
+        let chain = extract_member_chain(expr)?;
+        let binding = match chain.root {
+            MemberRoot::Identifier(name) => self.lookup_var(name)?.clone(),
+            MemberRoot::Call { call, awaited } if awaited || is_use_fetch_call(call) => {
+                self.resolve_call_binding(call)?
+            }
+            MemberRoot::Call { .. } => return None,
+        };
+        self.apply_member_segments_consumer(binding, &chain.segments, chain.read_span)
+    }
+
+    // Trace the full chain before walking its inner member expressions.
     fn inspect_member_chain(&mut self, expr: &Expression<'_>) {
-        let span = expr.span();
-        if self.seen_member_starts.contains(&span.start) {
+        if self.seen_member_starts.contains(&expr.span().start) {
             return;
         }
-        let Some((root_name, segments)) = extract_member_chain(expr) else {
-            return;
-        };
-        self.seen_member_starts.insert(span.start);
-        mark_inner_member_spans(expr, &mut self.seen_member_starts);
-
-        let Some(root_binding) = self.lookup_var(&root_name).cloned() else {
-            return;
-        };
-
-        match root_binding {
-            ConsumerBinding::Payload {
-                origins,
-                is_vue_ref,
-            } => {
-                let effective =
-                    if is_vue_ref && segments.first().map(String::as_str) == Some("value") {
-                        &segments[1..]
-                    } else {
-                        &segments[..]
-                    };
-                if !effective.is_empty() {
-                    self.emit_read_in_current_file(&origins, effective, span);
-                }
-            }
-            ConsumerBinding::Wrapper {
-                prop,
-                is_vue_ref,
-                origins,
-            } => {
-                let effective =
-                    if is_vue_ref && segments.first().map(String::as_str) == Some("value") {
-                        &segments[1..]
-                    } else {
-                        &segments[..]
-                    };
-                if effective.first().map(String::as_str) == Some(prop.as_str())
-                    && effective.len() > 1
-                {
-                    let after_prop = &effective[1..];
-                    let field_segs =
-                        if is_vue_ref && after_prop.first().map(String::as_str) == Some("value") {
-                            &after_prop[1..]
-                        } else {
-                            after_prop
-                        };
-                    if !field_segs.is_empty() {
-                        self.emit_read_in_current_file(&origins, field_segs, span);
-                    }
-                }
-            }
-            _ => {}
+        if self.resolve_member_binding(expr).is_some() {
+            self.seen_member_starts.insert(expr.span().start);
+            mark_inner_member_spans(expr, &mut self.seen_member_starts);
         }
     }
 
@@ -4892,7 +4888,9 @@ impl<'a> Visit<'a> for FileCrossConsumerVisitor<'_> {
                 self.bind_pattern(&decl.id, binding);
                 if matches!(
                     unwrap_expr(init),
-                    Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+                    Expression::StaticMemberExpression(_)
+                        | Expression::ComputedMemberExpression(_)
+                        | Expression::ChainExpression(_)
                 ) {
                     self.seen_member_starts
                         .insert(unwrap_expr(init).span().start);
@@ -4924,7 +4922,9 @@ impl<'a> Visit<'a> for FileCrossConsumerVisitor<'_> {
                 self.update_or_bind_var(&target_name, updated);
                 if matches!(
                     unwrap_expr(&it.right),
-                    Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+                    Expression::StaticMemberExpression(_)
+                        | Expression::ComputedMemberExpression(_)
+                        | Expression::ChainExpression(_)
                 ) {
                     self.seen_member_starts
                         .insert(unwrap_expr(&it.right).span().start);
@@ -4963,7 +4963,9 @@ impl<'a> Visit<'a> for FileCrossConsumerVisitor<'_> {
             let obj = unwrap_expr(&member.object);
             if matches!(
                 obj,
-                Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+                Expression::StaticMemberExpression(_)
+                    | Expression::ComputedMemberExpression(_)
+                    | Expression::ChainExpression(_)
             ) {
                 self.inspect_member_chain(obj);
             } else {
@@ -4985,7 +4987,9 @@ impl<'a> Visit<'a> for FileCrossConsumerVisitor<'_> {
     fn visit_expression(&mut self, expr: &Expression<'a>) {
         if matches!(
             expr,
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+            Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::ChainExpression(_)
         ) {
             self.inspect_member_chain(expr);
         }
@@ -5104,7 +5108,7 @@ impl VueTemplateCrossScanner<'_> {
         if self.seen_member_starts.contains(&span.start) {
             return;
         }
-        let Some((root_name, segments)) = extract_member_chain(expr) else {
+        let Some((root_name, segments)) = extract_identifier_chain(expr) else {
             return;
         };
         self.seen_member_starts.insert(span.start);
@@ -5188,7 +5192,9 @@ impl<'a> Visit<'a> for VueTemplateCrossScanner<'_> {
             let obj = unwrap_expr(&member.object);
             if matches!(
                 obj,
-                Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+                Expression::StaticMemberExpression(_)
+                    | Expression::ComputedMemberExpression(_)
+                    | Expression::ChainExpression(_)
             ) {
                 self.inspect_member_chain(obj);
             } else {
@@ -5201,7 +5207,9 @@ impl<'a> Visit<'a> for VueTemplateCrossScanner<'_> {
     fn visit_expression(&mut self, expr: &Expression<'a>) {
         if matches!(
             expr,
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+            Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::ChainExpression(_)
         ) {
             self.inspect_member_chain(expr);
         }
@@ -5585,20 +5593,6 @@ fn unwrap_hoc_expr<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
     }
 }
 
-fn unwrap_expr<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    loop {
-        match expr {
-            Expression::AwaitExpression(aw) => expr = &aw.argument,
-            Expression::ParenthesizedExpression(p) => expr = &p.expression,
-            Expression::TSAsExpression(ts) => expr = &ts.expression,
-            Expression::TSSatisfiesExpression(ts) => expr = &ts.expression,
-            Expression::TSTypeAssertion(ts) => expr = &ts.expression,
-            Expression::TSNonNullExpression(ts) => expr = &ts.expression,
-            _ => return expr,
-        }
-    }
-}
-
 fn is_use_fetch_callee(callee: &str) -> bool {
     callee == "useFetch"
         || callee == "useLazyFetch"
@@ -5721,35 +5715,6 @@ fn module_export_name_str(name: &ModuleExportName<'_>) -> Option<String> {
     }
 }
 
-fn extract_member_chain(expr: &Expression<'_>) -> Option<(String, Vec<String>)> {
-    let mut segments = Vec::new();
-    let mut current = unwrap_expr(expr);
-
-    loop {
-        match current {
-            Expression::StaticMemberExpression(member) => {
-                segments.push(member.property.name.to_string());
-                current = unwrap_expr(&member.object);
-            }
-            Expression::ChainExpression(chain) => match &chain.expression {
-                ChainElement::StaticMemberExpression(member) => {
-                    segments.push(member.property.name.to_string());
-                    current = unwrap_expr(&member.object);
-                }
-                _ => return None,
-            },
-            Expression::Identifier(ident) => {
-                if segments.is_empty() {
-                    return None;
-                }
-                segments.reverse();
-                return Some((ident.name.to_string(), segments));
-            }
-            _ => return None,
-        }
-    }
-}
-
 fn extract_jsx_member_chain(me: &JSXMemberExpression<'_>) -> Option<(String, Vec<String>)> {
     let mut segments = vec![me.property.name.to_string()];
     let mut current = &me.object;
@@ -5766,38 +5731,6 @@ fn extract_jsx_member_chain(me: &JSXMemberExpression<'_>) -> Option<(String, Vec
             }
             JSXMemberExpressionObject::ThisExpression(_) => return None,
         }
-    }
-}
-
-fn mark_inner_member_spans(expr: &Expression<'_>, seen: &mut HashSet<u32>) {
-    let mut current = unwrap_expr(expr);
-    loop {
-        match current {
-            Expression::StaticMemberExpression(member) => {
-                seen.insert(member.span.start);
-                current = unwrap_expr(&member.object);
-            }
-            Expression::ChainExpression(chain) => {
-                seen.insert(chain.span.start);
-                if let ChainElement::StaticMemberExpression(member) = &chain.expression {
-                    seen.insert(member.span.start);
-                    current = unwrap_expr(&member.object);
-                } else {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-}
-
-fn join_field_path(prefix: &str, segments: &[String]) -> String {
-    if prefix.is_empty() {
-        segments.join(".")
-    } else if segments.is_empty() {
-        prefix.to_string()
-    } else {
-        format!("{prefix}.{}", segments.join("."))
     }
 }
 
@@ -5916,6 +5849,94 @@ mod tests {
     use laine_core::config::{CustomClientConfig, ServiceConfig};
 
     use super::*;
+
+    // Verify call-rooted projections, helper parameter reads, and Vue template keys.
+    #[test]
+    fn traces_literal_projections_across_files() {
+        let services = [ServiceConfig {
+            name: "api".into(),
+            path: "api".into(),
+            base_urls: vec!["http://api".into()],
+            subdir: None,
+            include: Vec::new(),
+            openapi: None,
+            routes: None,
+        }];
+        let ctx = ExtractContext {
+            services: &services,
+            clients: &[],
+            env: &BTreeMap::new(),
+        };
+        let files = [
+            ("orders.ts".into(), "export async function load() { return (await axios.get('http://api/orders/42'))['data']; }".into()),
+            ("render.ts".into(), "export function render(o) { return o?.['total']!; }".into()),
+            ("consumer.ts".into(), "import { load } from './orders';\nimport { render } from './render';\n(await load())?.['total'];\nrender(await load());\nload().total;\nunknown().total;".into()),
+            ("Order.vue".into(), "<script setup>\nimport { load } from './orders';\nconst order = await load();\n</script>\n<template>{{ order['total'] }}</template>".into()),
+        ];
+        let resolver = |_: &str, spec: &str| Some(format!("{}.ts", spec.trim_start_matches("./")));
+        let reads = analyze_cross_file_dataflow(&files, ctx, &resolver);
+        let mut locations: Vec<_> = reads
+            .iter()
+            .map(|read| {
+                assert_eq!(read.field_path, "total");
+                (read.read_file.as_str(), read.read_line)
+            })
+            .collect();
+        locations.sort_unstable();
+        assert_eq!(
+            locations,
+            [("Order.vue", 5), ("consumer.ts", 3), ("render.ts", 1)]
+        );
+    }
+
+    // Keep indexed payload prefixes in imported helpers, direct reads, and Vue templates.
+    #[test]
+    fn traces_field_prefix_before_an_unresolved_index_across_files() {
+        let services = [ServiceConfig {
+            name: "api".into(),
+            path: "api".into(),
+            base_urls: vec!["http://api".into()],
+            subdir: None,
+            include: Vec::new(),
+            openapi: None,
+            routes: None,
+        }];
+        let ctx = ExtractContext {
+            services: &services,
+            clients: &[],
+            env: &BTreeMap::new(),
+        };
+        let resolver = |_: &str, spec: &str| Some(format!("{}.ts", spec.trim_start_matches("./")));
+        for index in ["0", "i"] {
+            let files = [
+                ("orders.ts".into(), "export async function load() { return (await fetch('http://api/orders/42')).json(); }".into()),
+                ("render.ts".into(), format!("export function render(o) {{ console.log(o.tags[{index}]); }}")),
+                ("consumer.ts".into(), format!("import {{ load }} from './orders';\nimport {{ render }} from './render';\nconst order = await load();\nconsole.log(order.items[{index}]);\nrender(order);")),
+                ("Order.vue".into(), format!("<script setup>\nimport {{ load }} from './orders';\nconst order = await load();\n</script>\n<template>{{{{ order.items[{index}] }}}}</template>")),
+            ];
+            let reads = analyze_cross_file_dataflow(&files, ctx, &resolver);
+            let mut locations: Vec<_> = reads
+                .iter()
+                .map(|read| {
+                    (
+                        read.read_file.as_str(),
+                        read.read_line,
+                        read.field_path.as_str(),
+                    )
+                })
+                .collect();
+            locations.sort_unstable();
+            assert_eq!(
+                locations,
+                [
+                    ("Order.vue", 5, "items"),
+                    ("consumer.ts", 4, "items"),
+                    ("render.ts", 1, "tags")
+                ],
+                "index {index}"
+            );
+        }
+    }
 
     // Distingue una cadena que concluye en el límite de otra que necesita un salto más.
     #[test]

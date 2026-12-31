@@ -10,7 +10,7 @@ use crate::config::{CustomClientConfig, WorkspaceConfig};
 use crate::error::{LaineError, Result};
 
 // Version both the repository and per-blob extraction payloads.
-pub const CACHE_SCHEMA_VERSION: u32 = 18;
+pub const CACHE_SCHEMA_VERSION: u32 = 19;
 const PHYSICAL_SCHEMA_VERSION: u32 = 2;
 
 const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;

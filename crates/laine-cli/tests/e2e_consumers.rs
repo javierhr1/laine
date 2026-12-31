@@ -258,6 +258,110 @@ fn filters_response_field_reads() {
     assert!(city.get("indirect_consumers").is_none());
 }
 
+// Verify the CLI reports each literal TypeScript read at its exact source location.
+#[test]
+fn reports_typescript_call_results_and_literal_brackets() {
+    let workspace = Workspace::new("ts-call-reads", r#"openapi = "openapi.yaml""#);
+    let config = workspace.root.join("laine.toml");
+    let mut contents = fs::read_to_string(&config).unwrap();
+    contents.push_str(
+        r#"
+[[clients]]
+callee = "$fetch"
+target_service = "customer-service"
+"#,
+    );
+    fs::write(config, contents).unwrap();
+
+    let cases = [
+        ("return.ts", "return (await res.json()).total;", 4),
+        ("const.ts", "const t = (await res.json()).total;", 4),
+        ("optional.ts", "(await res.json())?.total;", 4),
+        (
+            "as.ts",
+            "((await res.json()) as { total: number }).total;",
+            4,
+        ),
+        (
+            "satisfies.ts",
+            "((await res.json()) satisfies { total: number }).total;",
+            4,
+        ),
+        (
+            "assertion.ts",
+            "(<{ total: number }>(await res.json())).total;",
+            4,
+        ),
+        ("nonnull.ts", "(await res.json())?.['total']!;", 4),
+        ("bracket.ts", r#"(await res.json())["total"];"#, 4),
+        (
+            "optional-bracket.ts",
+            r#"(await res.json())?.["total"];"#,
+            4,
+        ),
+        ("argument.ts", "console.log((await res.json()).total);", 4),
+        ("nested.ts", "(await (await fetch(url)).json()).total;", 4),
+        ("axios.ts", "(await axios.get(url)).data.total;", 4),
+        (
+            "destructure.ts",
+            "const { total } = (await axios.get(url)).data;",
+            4,
+        ),
+        ("custom.ts", "(await $fetch('/customers/42')).total;", 4),
+        (
+            "literal.ts",
+            "const order = await res.json();\norder['total'];",
+            5,
+        ),
+        (
+            "optional-literal.ts",
+            "const order = await res.json();\norder?.['total'];",
+            5,
+        ),
+        (
+            "template.ts",
+            "const order = await res.json();\norder[`total`];",
+            5,
+        ),
+        (
+            "wrapper-key.ts",
+            "const r = await axios.get(url);\nr['data'].total;",
+            5,
+        ),
+        ("multiline.ts", "(await res.json())\n  .total;", 5),
+    ];
+    for (file, body, _) in cases {
+        let source = format!(
+            "const url = 'http://customer-service/customers/42';\nasync function read() {{\nconst res = await fetch(url);\n{body}\n}}"
+        );
+        workspace.write("billing-service", file, &source);
+    }
+    let repo = workspace.root.join("billing-service");
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["commit", "--no-gpg-sign", "-m", "add TypeScript readers"],
+    );
+
+    let report = json(workspace.query("/customers/42", &["--field", "total", "--format=json"]));
+    let mut actual: Vec<_> = report["consumers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            assert_eq!(hit["repo"], "billing-service");
+            (
+                hit["evidence"]["file"].as_str().unwrap(),
+                hit["evidence"]["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    actual.sort_unstable();
+    let mut expected = cases.map(|(file, _, line)| (file, line));
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
 // Distinguish committed, staged, and unstaged calls and verify mutable cache invalidation.
 #[test]
 fn selects_consumer_snapshots() {

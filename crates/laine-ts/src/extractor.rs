@@ -10,9 +10,8 @@ use laine_core::url::{resolve_custom_client_url, resolve_http_service_url, resol
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern,
-    CallExpression, ChainElement, Expression, FormalParameters, Function, ObjectExpression,
-    ObjectPropertyKind, Program, PropertyKey, Statement, TSTypeAnnotation, TemplateLiteral,
-    VariableDeclarator,
+    CallExpression, Expression, FormalParameters, Function, ObjectExpression, ObjectPropertyKind,
+    Program, PropertyKey, Statement, TSTypeAnnotation, TemplateLiteral, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -20,6 +19,10 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use serde::{Deserialize, Serialize};
 
+use crate::ast::{
+    MemberRoot, extract_identifier_chain, extract_member_chain, join_field_path,
+    mark_inner_member_spans, unwrap_expr,
+};
 use crate::cross_file::FileAxiosImports;
 use crate::vue::{extract_vue_scripts_with_setup, extract_vue_template_expressions};
 
@@ -261,7 +264,7 @@ impl TemplateExprScanner<'_> {
         if self.seen_member_spans.contains(&span.start) {
             return;
         }
-        let Some((root_name, segments)) = extract_member_chain(expr) else {
+        let Some((root_name, segments)) = extract_identifier_chain(expr) else {
             return;
         };
         self.seen_member_spans.insert(span.start);
@@ -310,7 +313,9 @@ impl<'a> Visit<'a> for TemplateExprScanner<'_> {
     fn visit_expression(&mut self, expr: &Expression<'a>) {
         if matches!(
             expr,
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+            Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::ChainExpression(_)
         ) {
             self.inspect_member_chain(expr);
         }
@@ -557,23 +562,27 @@ struct ParamReadScanner {
 }
 
 impl<'a> Visit<'a> for ParamReadScanner {
+    // Leave rejected chains unmarked so the walk can still find a readable prefix.
     fn visit_expression(&mut self, expr: &Expression<'a>) {
+        let span = expr.span();
         if matches!(
             expr,
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
-        ) && self.seen_spans.insert(expr.span().start)
+            Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::ChainExpression(_)
+        ) && !self.seen_spans.contains(&span.start)
+            && let Some((root, segments)) = extract_identifier_chain(expr)
         {
-            if let Some((root, segments)) = extract_member_chain(expr)
-                && let Some((param_index, prefix)) = self.params.get(&root)
-            {
+            self.seen_spans.insert(span.start);
+            mark_inner_member_spans(expr, &mut self.seen_spans);
+            if let Some((param_index, prefix)) = self.params.get(&root) {
                 let field_path = join_field_path(prefix, &segments);
                 self.reads.push(HelperParamRead {
                     param_index: *param_index,
                     field_path,
-                    span: expr.span(),
+                    span,
                 });
             }
-            mark_inner_member_spans(expr, &mut self.seen_spans);
         }
         walk::walk_expression(self, expr);
     }
@@ -590,7 +599,7 @@ struct FileExtractor<'s> {
     calls: Vec<ExtractedHttpCall>,
     field_reads: Vec<ExtractedFieldRead>,
     unresolved_calls: Vec<ExtractedUnresolvedCall>,
-    seen_call_spans: HashSet<u32>,
+    call_results: HashMap<Span, Option<(CallResultShape, usize)>>,
     seen_member_spans: HashSet<u32>,
     seen_reads: HashSet<(usize, String, usize)>,
 }
@@ -613,7 +622,7 @@ impl<'s> FileExtractor<'s> {
             calls: Vec::new(),
             field_reads: Vec::new(),
             unresolved_calls: Vec::new(),
-            seen_call_spans: HashSet::new(),
+            call_results: HashMap::new(),
             seen_member_spans: HashSet::new(),
             seen_reads: HashSet::new(),
         }
@@ -1104,11 +1113,21 @@ impl<'s> FileExtractor<'s> {
 
     // Records each call and retains unresolved diagnostics for dynamic destinations and methods.
     fn process_http_call(&mut self, call: &CallExpression<'_>) -> Option<(CallResultShape, usize)> {
-        let target = self.classify_http_call(call)?;
-        if !self.seen_call_spans.insert(call.span.start) {
-            return None;
+        if let Some(result) = self.call_results.get(&call.span) {
+            return *result;
         }
+        let target = self.classify_http_call(call)?;
+        let result = self.record_http_call(call, target);
+        self.call_results.insert(call.span, result);
+        result
+    }
 
+    // Resolve the request and record its endpoint or a diagnostic once.
+    fn record_http_call(
+        &mut self,
+        call: &CallExpression<'_>,
+        target: CallTarget,
+    ) -> Option<(CallResultShape, usize)> {
         let (client_kind, method, result_shape) = match &target {
             CallTarget::Fetch(m) => (HttpClientKind::Fetch, *m, CallResultShape::FetchResponse),
             CallTarget::UseFetch(m) => {
@@ -1387,262 +1406,282 @@ impl<'s> FileExtractor<'s> {
                     .cloned()
                     .map(VarBinding::StringLiteral)
             }
-            Expression::CallExpression(call) => {
-                // Local `axios.create({ baseURL })`
-                if let Some(instance) = self.detect_axios_create(call) {
-                    return Some(instance);
-                }
+            Expression::CallExpression(call) => self.resolve_call_binding(call),
+            Expression::Identifier(ident) => self.lookup_var(ident.name.as_str()).cloned(),
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::ChainExpression(_) => self.resolve_member_binding(unwrapped),
+            _ => None,
+        }
+    }
 
-                // Vue `ref(...)` / `shallowRef(...)`
-                if is_vue_ref_call(call) {
-                    let declared_type = self.extract_vue_ref_type(call);
-                    if let Some(arg_expr) = call.arguments.first().and_then(Argument::as_expression)
-                        && let Some(inner) = self.resolve_binding_from_expr(arg_expr)
-                    {
-                        match inner {
-                            VarBinding::JsonPayload {
-                                call_id, prefix, ..
-                            } => {
-                                if prefix.is_empty() {
-                                    self.maybe_backfill_call_response_type(call_id, declared_type);
-                                }
-                                return Some(VarBinding::JsonPayload {
-                                    call_id,
-                                    prefix,
-                                    is_vue_ref: true,
-                                });
-                            }
-                            VarBinding::AxiosResponse { call_id, .. } => {
-                                return Some(VarBinding::AxiosResponse {
-                                    call_id,
-                                    is_vue_ref: true,
-                                });
-                            }
-                            VarBinding::FetchResponse { call_id, .. } => {
-                                return Some(VarBinding::FetchResponse {
-                                    call_id,
-                                    is_vue_ref: true,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                    return Some(VarBinding::VueRefEmpty { declared_type });
-                }
+    // Resolve direct clients, response conversions, and supported wrappers.
+    fn resolve_call_binding(&mut self, call: &CallExpression<'_>) -> Option<VarBinding> {
+        // Local `axios.create({ baseURL })`
+        if let Some(instance) = self.detect_axios_create(call) {
+            return Some(instance);
+        }
 
-                // Zod `UserSchema.parse(data)` / `UserSchema.safeParse(data)`
-                if let Some(schema_name) = crate::zod::extract_zod_parse_schema_reference(call)
-                    && let Some(arg_expr) = call.arguments.first().and_then(Argument::as_expression)
-                    && let Some(inner) = self.resolve_binding_from_expr(arg_expr)
-                {
-                    let is_safe_parse = matches!(
-                        unwrap_expr(&call.callee),
-                        Expression::StaticMemberExpression(m)
-                            if matches!(m.property.name.as_str(), "safeParse" | "safeParseAsync")
-                    );
-                    if let VarBinding::JsonPayload {
-                        call_id,
-                        prefix,
-                        is_vue_ref,
-                    } = inner
-                    {
+        // Vue `ref(...)` / `shallowRef(...)`
+        if is_vue_ref_call(call) {
+            let declared_type = self.extract_vue_ref_type(call);
+            if let Some(arg_expr) = call.arguments.first().and_then(Argument::as_expression)
+                && let Some(inner) = self.resolve_binding_from_expr(arg_expr)
+            {
+                match inner {
+                    VarBinding::JsonPayload {
+                        call_id, prefix, ..
+                    } => {
                         if prefix.is_empty() {
-                            self.maybe_backfill_call_schema(call_id, schema_name);
+                            self.maybe_backfill_call_response_type(call_id, declared_type);
                         }
-                        if is_safe_parse {
-                            return Some(VarBinding::AxiosResponse {
-                                call_id,
-                                is_vue_ref: false,
-                            });
-                        }
-                        return Some(VarBinding::JsonPayload {
-                            call_id,
-                            prefix,
-                            is_vue_ref,
-                        });
-                    }
-                }
-
-                // Vue `computed(() => expr)` returning a tracked payload or sub-field
-                if is_vue_computed_call(call)
-                    && let Some(Argument::ArrowFunctionExpression(arrow)) = call.arguments.first()
-                {
-                    let body_expr = match &arrow.body {
-                        oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
-                            if body.statements.len() == 1 {
-                                match &body.statements[0] {
-                                    Statement::ReturnStatement(ret) => ret.argument.as_ref(),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            }
-                        }
-                        other => other.as_expression(),
-                    };
-
-                    if let Some(expr) = body_expr
-                        && let Some(VarBinding::JsonPayload {
-                            call_id, prefix, ..
-                        }) = self.resolve_binding_from_expr(expr)
-                    {
                         return Some(VarBinding::JsonPayload {
                             call_id,
                             prefix,
                             is_vue_ref: true,
                         });
                     }
+                    VarBinding::AxiosResponse { call_id, .. } => {
+                        return Some(VarBinding::AxiosResponse {
+                            call_id,
+                            is_vue_ref: true,
+                        });
+                    }
+                    VarBinding::FetchResponse { call_id, .. } => {
+                        return Some(VarBinding::FetchResponse {
+                            call_id,
+                            is_vue_ref: true,
+                        });
+                    }
+                    _ => {}
                 }
+            }
+            return Some(VarBinding::VueRefEmpty { declared_type });
+        }
 
-                // Direct `fetch(...)`, `useFetch(...)`, `axios.get(...)`, or configured custom client
-                if let Some((shape, call_id)) = self.process_http_call(call) {
-                    return Some(match shape {
-                        CallResultShape::FetchResponse => VarBinding::FetchResponse {
-                            call_id,
-                            is_vue_ref: false,
-                        },
-                        CallResultShape::AxiosResponse => VarBinding::AxiosResponse {
-                            call_id,
-                            is_vue_ref: false,
-                        },
-                        CallResultShape::UseFetchResponse => VarBinding::UseFetchResponse(call_id),
-                        // Custom clients like `$fetch<T>` / `getClient().fetch<T>` return parsed JSON directly.
-                        CallResultShape::JsonPayload => VarBinding::JsonPayload {
-                            call_id,
-                            prefix: String::new(),
-                            is_vue_ref: false,
-                        },
-                    });
+        // Zod `UserSchema.parse(data)` / `UserSchema.safeParse(data)`
+        if let Some(schema_name) = crate::zod::extract_zod_parse_schema_reference(call)
+            && let Some(arg_expr) = call.arguments.first().and_then(Argument::as_expression)
+            && let Some(inner) = self.resolve_binding_from_expr(arg_expr)
+        {
+            let is_safe_parse = matches!(
+                unwrap_expr(&call.callee),
+                Expression::StaticMemberExpression(m)
+                    if matches!(m.property.name.as_str(), "safeParse" | "safeParseAsync")
+            );
+            if let VarBinding::JsonPayload {
+                call_id,
+                prefix,
+                is_vue_ref,
+            } = inner
+            {
+                if prefix.is_empty() {
+                    self.maybe_backfill_call_schema(call_id, schema_name);
                 }
-
-                // `res.json()` or `(await fetch(...)).json()`
-                if let Expression::StaticMemberExpression(member) = unwrap_expr(&call.callee)
-                    && member.property.name == "json"
-                    && let Some(VarBinding::FetchResponse { call_id, .. }) =
-                        self.resolve_binding_from_expr(&member.object)
-                {
-                    return Some(VarBinding::JsonPayload {
+                if is_safe_parse {
+                    return Some(VarBinding::AxiosResponse {
                         call_id,
-                        prefix: String::new(),
                         is_vue_ref: false,
                     });
                 }
-                None
+                return Some(VarBinding::JsonPayload {
+                    call_id,
+                    prefix,
+                    is_vue_ref,
+                });
             }
-            Expression::Identifier(ident) => self.lookup_var(ident.name.as_str()).cloned(),
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => {
-                let (root_name, segments) = extract_member_chain(unwrapped)?;
-                let root_binding = self.lookup_var(&root_name)?.clone();
-                match root_binding {
-                    VarBinding::FetchResponse {
+        }
+
+        // Vue `computed(() => expr)` returning a tracked payload or sub-field
+        if is_vue_computed_call(call)
+            && let Some(Argument::ArrowFunctionExpression(arrow)) = call.arguments.first()
+        {
+            let body_expr = match &arrow.body {
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                    if body.statements.len() == 1 {
+                        match &body.statements[0] {
+                            Statement::ReturnStatement(ret) => ret.argument.as_ref(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                other => other.as_expression(),
+            };
+
+            if let Some(expr) = body_expr
+                && let Some(VarBinding::JsonPayload {
+                    call_id, prefix, ..
+                }) = self.resolve_binding_from_expr(expr)
+            {
+                return Some(VarBinding::JsonPayload {
+                    call_id,
+                    prefix,
+                    is_vue_ref: true,
+                });
+            }
+        }
+
+        // Direct `fetch(...)`, `useFetch(...)`, `axios.get(...)`, or configured custom client
+        if let Some((shape, call_id)) = self.process_http_call(call) {
+            return Some(match shape {
+                CallResultShape::FetchResponse => VarBinding::FetchResponse {
+                    call_id,
+                    is_vue_ref: false,
+                },
+                CallResultShape::AxiosResponse => VarBinding::AxiosResponse {
+                    call_id,
+                    is_vue_ref: false,
+                },
+                CallResultShape::UseFetchResponse => VarBinding::UseFetchResponse(call_id),
+                // Custom clients like `$fetch<T>` / `getClient().fetch<T>` return parsed JSON directly.
+                CallResultShape::JsonPayload => VarBinding::JsonPayload {
+                    call_id,
+                    prefix: String::new(),
+                    is_vue_ref: false,
+                },
+            });
+        }
+
+        // `res.json()` or `(await fetch(...)).json()`
+        if let Expression::StaticMemberExpression(member) = unwrap_expr(&call.callee)
+            && member.property.name == "json"
+            && let Some(VarBinding::FetchResponse { call_id, .. }) =
+                self.resolve_binding_from_expr(&member.object)
+        {
+            return Some(VarBinding::JsonPayload {
+                call_id,
+                prefix: String::new(),
+                is_vue_ref: false,
+            });
+        }
+        None
+    }
+
+    // Resolve the root once and apply its literal projections to trace the read.
+    fn resolve_member_binding(&mut self, expr: &Expression<'_>) -> Option<VarBinding> {
+        let chain = extract_member_chain(expr)?;
+        let binding = match chain.root {
+            MemberRoot::Identifier(name) => self.lookup_var(name)?.clone(),
+            MemberRoot::Call { call, awaited } => match self.resolve_call_binding(call)? {
+                binding @ VarBinding::UseFetchResponse(_) => binding,
+                binding if awaited => binding,
+                _ => return None,
+            },
+        };
+        self.apply_member_segments(binding, &chain.segments, chain.read_span)
+    }
+
+    // Remove client and Vue wrappers before recording payload field segments.
+    fn apply_member_segments(
+        &mut self,
+        root_binding: VarBinding,
+        segments: &[String],
+        span: Span,
+    ) -> Option<VarBinding> {
+        match root_binding {
+            VarBinding::FetchResponse {
+                call_id,
+                is_vue_ref: true,
+            } if segments.len() == 1 && segments[0] == "value" => Some(VarBinding::FetchResponse {
+                call_id,
+                is_vue_ref: false,
+            }),
+            VarBinding::AxiosResponse {
+                call_id,
+                is_vue_ref,
+            } => {
+                let effective =
+                    if is_vue_ref && segments.first().map(String::as_str) == Some("value") {
+                        &segments[1..]
+                    } else {
+                        segments
+                    };
+                if effective.is_empty() {
+                    return Some(VarBinding::AxiosResponse {
                         call_id,
+                        is_vue_ref: false,
+                    });
+                }
+                if effective[0] != "data" {
+                    return None;
+                }
+                let field_segments = &effective[1..];
+                if field_segments.is_empty() {
+                    Some(VarBinding::JsonPayload {
+                        call_id,
+                        prefix: String::new(),
+                        is_vue_ref: false,
+                    })
+                } else {
+                    let field_path = field_segments.join(".");
+                    self.record_field_read(call_id, field_path.clone(), span);
+                    Some(VarBinding::JsonPayload {
+                        call_id,
+                        prefix: field_path,
+                        is_vue_ref: false,
+                    })
+                }
+            }
+            VarBinding::UseFetchResponse(call_id) => {
+                if segments.first().map(String::as_str) != Some("data") {
+                    return None;
+                }
+                let after_data = &segments[1..];
+                if after_data.is_empty() {
+                    return Some(VarBinding::JsonPayload {
+                        call_id,
+                        prefix: String::new(),
                         is_vue_ref: true,
-                    } if segments.len() == 1 && segments[0] == "value" => {
-                        Some(VarBinding::FetchResponse {
-                            call_id,
-                            is_vue_ref: false,
-                        })
-                    }
-                    VarBinding::AxiosResponse {
+                    });
+                }
+                let field_segments = if after_data.first().map(String::as_str) == Some("value") {
+                    &after_data[1..]
+                } else {
+                    after_data
+                };
+                if field_segments.is_empty() {
+                    Some(VarBinding::JsonPayload {
                         call_id,
-                        is_vue_ref,
-                    } => {
-                        let effective = if is_vue_ref
-                            && segments.first().map(String::as_str) == Some("value")
-                        {
-                            &segments[1..]
-                        } else {
-                            &segments[..]
-                        };
-                        if effective.is_empty() {
-                            return Some(VarBinding::AxiosResponse {
-                                call_id,
-                                is_vue_ref: false,
-                            });
-                        }
-                        if effective[0] != "data" {
-                            return None;
-                        }
-                        let field_segments = &effective[1..];
-                        if field_segments.is_empty() {
-                            Some(VarBinding::JsonPayload {
-                                call_id,
-                                prefix: String::new(),
-                                is_vue_ref: false,
-                            })
-                        } else {
-                            let field_path = field_segments.join(".");
-                            self.record_field_read(call_id, field_path.clone(), unwrapped.span());
-                            Some(VarBinding::JsonPayload {
-                                call_id,
-                                prefix: field_path,
-                                is_vue_ref: false,
-                            })
-                        }
-                    }
-                    VarBinding::UseFetchResponse(call_id) => {
-                        if segments.first().map(String::as_str) != Some("data") {
-                            return None;
-                        }
-                        let after_data = &segments[1..];
-                        if after_data.is_empty() {
-                            return Some(VarBinding::JsonPayload {
-                                call_id,
-                                prefix: String::new(),
-                                is_vue_ref: true,
-                            });
-                        }
-                        let field_segments =
-                            if after_data.first().map(String::as_str) == Some("value") {
-                                &after_data[1..]
-                            } else {
-                                after_data
-                            };
-                        if field_segments.is_empty() {
-                            Some(VarBinding::JsonPayload {
-                                call_id,
-                                prefix: String::new(),
-                                is_vue_ref: false,
-                            })
-                        } else {
-                            let field_path = field_segments.join(".");
-                            self.record_field_read(call_id, field_path.clone(), unwrapped.span());
-                            Some(VarBinding::JsonPayload {
-                                call_id,
-                                prefix: field_path,
-                                is_vue_ref: false,
-                            })
-                        }
-                    }
-                    VarBinding::JsonPayload {
+                        prefix: String::new(),
+                        is_vue_ref: false,
+                    })
+                } else {
+                    let field_path = field_segments.join(".");
+                    self.record_field_read(call_id, field_path.clone(), span);
+                    Some(VarBinding::JsonPayload {
+                        call_id,
+                        prefix: field_path,
+                        is_vue_ref: false,
+                    })
+                }
+            }
+            VarBinding::JsonPayload {
+                call_id,
+                prefix,
+                is_vue_ref,
+            } => {
+                let effective =
+                    if is_vue_ref && segments.first().map(String::as_str) == Some("value") {
+                        &segments[1..]
+                    } else {
+                        segments
+                    };
+                if effective.is_empty() {
+                    Some(VarBinding::JsonPayload {
                         call_id,
                         prefix,
-                        is_vue_ref,
-                    } => {
-                        let effective = if is_vue_ref
-                            && segments.first().map(String::as_str) == Some("value")
-                        {
-                            &segments[1..]
-                        } else {
-                            &segments[..]
-                        };
-                        if effective.is_empty() {
-                            Some(VarBinding::JsonPayload {
-                                call_id,
-                                prefix,
-                                is_vue_ref: false,
-                            })
-                        } else {
-                            let full_path = join_field_path(&prefix, effective);
-                            self.record_field_read(call_id, full_path.clone(), unwrapped.span());
-                            Some(VarBinding::JsonPayload {
-                                call_id,
-                                prefix: full_path,
-                                is_vue_ref: false,
-                            })
-                        }
-                    }
-                    _ => None,
+                        is_vue_ref: false,
+                    })
+                } else {
+                    let full_path = join_field_path(&prefix, effective);
+                    self.record_field_read(call_id, full_path.clone(), span);
+                    Some(VarBinding::JsonPayload {
+                        call_id,
+                        prefix: full_path,
+                        is_vue_ref: false,
+                    })
                 }
             }
             _ => None,
@@ -1705,68 +1744,14 @@ impl<'s> FileExtractor<'s> {
         }
     }
 
+    // Trace the full chain before walking its inner member expressions.
     fn inspect_member_chain(&mut self, expr: &Expression<'_>) {
-        let span = expr.span();
-        if self.seen_member_spans.contains(&span.start) {
+        if self.seen_member_spans.contains(&expr.span().start) {
             return;
         }
-        let Some((root_name, segments)) = extract_member_chain(expr) else {
-            return;
-        };
-        self.seen_member_spans.insert(span.start);
-        mark_inner_member_spans(expr, &mut self.seen_member_spans);
-
-        let Some(root_binding) = self.lookup_var(&root_name).cloned() else {
-            return;
-        };
-
-        match root_binding {
-            VarBinding::JsonPayload {
-                call_id,
-                prefix,
-                is_vue_ref,
-            } => {
-                let effective =
-                    if is_vue_ref && segments.first().map(String::as_str) == Some("value") {
-                        &segments[1..]
-                    } else {
-                        &segments[..]
-                    };
-                if !effective.is_empty() {
-                    let full_path = join_field_path(&prefix, effective);
-                    self.record_field_read(call_id, full_path, span);
-                }
-            }
-            VarBinding::AxiosResponse {
-                call_id,
-                is_vue_ref,
-            } => {
-                let effective =
-                    if is_vue_ref && segments.first().map(String::as_str) == Some("value") {
-                        &segments[1..]
-                    } else {
-                        &segments[..]
-                    };
-                if effective.first().map(String::as_str) == Some("data") && effective.len() > 1 {
-                    let full_path = effective[1..].join(".");
-                    self.record_field_read(call_id, full_path, span);
-                }
-            }
-            VarBinding::UseFetchResponse(call_id)
-                if segments.first().map(String::as_str) == Some("data") && segments.len() > 1 =>
-            {
-                let after_data = &segments[1..];
-                let effective = if after_data.first().map(String::as_str) == Some("value") {
-                    &after_data[1..]
-                } else {
-                    after_data
-                };
-                if !effective.is_empty() {
-                    let full_path = effective.join(".");
-                    self.record_field_read(call_id, full_path, span);
-                }
-            }
-            _ => {}
+        if self.resolve_member_binding(expr).is_some() {
+            self.seen_member_spans.insert(expr.span().start);
+            mark_inner_member_spans(expr, &mut self.seen_member_spans);
         }
     }
 }
@@ -1813,7 +1798,9 @@ impl<'a> Visit<'a> for FileExtractor<'_> {
                 self.bind_pattern(&decl.id, binding);
                 if matches!(
                     unwrap_expr(init),
-                    Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+                    Expression::StaticMemberExpression(_)
+                        | Expression::ComputedMemberExpression(_)
+                        | Expression::ChainExpression(_)
                 ) {
                     self.seen_member_spans
                         .insert(unwrap_expr(init).span().start);
@@ -1842,7 +1829,9 @@ impl<'a> Visit<'a> for FileExtractor<'_> {
                 self.update_or_bind_var(&target_name, updated);
                 if matches!(
                     unwrap_expr(&it.right),
-                    Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+                    Expression::StaticMemberExpression(_)
+                        | Expression::ComputedMemberExpression(_)
+                        | Expression::ChainExpression(_)
                 ) {
                     self.seen_member_spans
                         .insert(unwrap_expr(&it.right).span().start);
@@ -1875,7 +1864,9 @@ impl<'a> Visit<'a> for FileExtractor<'_> {
     fn visit_expression(&mut self, expr: &Expression<'a>) {
         if matches!(
             expr,
-            Expression::StaticMemberExpression(_) | Expression::ChainExpression(_)
+            Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::ChainExpression(_)
         ) {
             self.inspect_member_chain(expr);
         }
@@ -2168,21 +2159,6 @@ fn extract_env_var_name(expr: &Expression<'_>) -> Option<String> {
     }
 }
 
-// Unwrap syntax that preserves the underlying expression.
-fn unwrap_expr<'a, 'b>(mut expr: &'a Expression<'b>) -> &'a Expression<'b> {
-    loop {
-        match expr {
-            Expression::AwaitExpression(aw) => expr = &aw.argument,
-            Expression::ParenthesizedExpression(p) => expr = &p.expression,
-            Expression::TSAsExpression(ts) => expr = &ts.expression,
-            Expression::TSSatisfiesExpression(ts) => expr = &ts.expression,
-            Expression::TSTypeAssertion(ts) => expr = &ts.expression,
-            Expression::TSNonNullExpression(ts) => expr = &ts.expression,
-            _ => return expr,
-        }
-    }
-}
-
 // Distinguish missing arguments from positions that could be filled by a spread.
 fn call_argument<'a, 'b>(
     call: &'a CallExpression<'b>,
@@ -2285,67 +2261,6 @@ fn property_key_name(key: &PropertyKey<'_>) -> Option<String> {
     }
 }
 
-fn extract_member_chain(expr: &Expression<'_>) -> Option<(String, Vec<String>)> {
-    let mut segments = Vec::new();
-    let mut current = unwrap_expr(expr);
-
-    loop {
-        match current {
-            Expression::StaticMemberExpression(member) => {
-                segments.push(member.property.name.to_string());
-                current = unwrap_expr(&member.object);
-            }
-            Expression::ChainExpression(chain) => match &chain.expression {
-                ChainElement::StaticMemberExpression(member) => {
-                    segments.push(member.property.name.to_string());
-                    current = unwrap_expr(&member.object);
-                }
-                _ => return None,
-            },
-            Expression::Identifier(ident) => {
-                if segments.is_empty() {
-                    return None;
-                }
-                segments.reverse();
-                return Some((ident.name.to_string(), segments));
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn mark_inner_member_spans(expr: &Expression<'_>, seen: &mut HashSet<u32>) {
-    let mut current = unwrap_expr(expr);
-    loop {
-        match current {
-            Expression::StaticMemberExpression(member) => {
-                seen.insert(member.span.start);
-                current = unwrap_expr(&member.object);
-            }
-            Expression::ChainExpression(chain) => {
-                seen.insert(chain.span.start);
-                if let ChainElement::StaticMemberExpression(member) = &chain.expression {
-                    seen.insert(member.span.start);
-                    current = unwrap_expr(&member.object);
-                } else {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-}
-
-fn join_field_path(prefix: &str, segments: &[String]) -> String {
-    if prefix.is_empty() {
-        segments.join(".")
-    } else if segments.is_empty() {
-        prefix.to_string()
-    } else {
-        format!("{prefix}.{}", segments.join("."))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2367,6 +2282,198 @@ mod tests {
             routes: None,
             base_urls: vec!["http://customer-service".into()],
         }]
+    }
+
+    // Verify local projections and literal keys through expression wrappers and bindings.
+    #[test]
+    fn traces_literal_reads_on_call_results() {
+        let services = customer_services();
+        let clients = [CustomClientConfig {
+            consumer_service: None,
+            callee: "$fetch".into(),
+            target_service: "customer-service".into(),
+            path_prefix: None,
+        }];
+        let env = BTreeMap::new();
+        let ctx = ExtractContext {
+            services: &services,
+            clients: &clients,
+            env: &env,
+        };
+        let url = "'http://customer-service/orders/42'";
+        let cases = [
+            ("return (await res.json()).total;".into(), "total", 3, 1),
+            ("const t = (await res.json()).total;".into(), "total", 3, 1),
+            ("(await res.json())?.total;".into(), "total", 3, 1),
+            (
+                "((await res.json()) as {total: number}).total;".into(),
+                "total",
+                3,
+                1,
+            ),
+            (
+                "((await res.json()) satisfies {total: number}).total;".into(),
+                "total",
+                3,
+                1,
+            ),
+            (
+                "(<{total: number}>(await res.json())).total;".into(),
+                "total",
+                3,
+                1,
+            ),
+            ("(await res.json())!.total;".into(), "total", 3, 1),
+            ("(await res.json())?.['total']!;".into(), "total", 3, 1),
+            ("(await res.json())['total'];".into(), "total", 3, 1),
+            (
+                "console.log((await res.json()).total);".into(),
+                "total",
+                3,
+                1,
+            ),
+            (
+                format!("(await (await fetch({url})).json()).total;"),
+                "total",
+                3,
+                2,
+            ),
+            (
+                format!("(await axios.get({url})).data.total;"),
+                "total",
+                3,
+                2,
+            ),
+            (
+                format!("const {{total}} = (await axios.get({url})).data;"),
+                "total",
+                3,
+                2,
+            ),
+            (format!("(await $fetch({url})).total;"), "total", 3, 2),
+            (format!("useFetch({url}).data.value.total;"), "total", 3, 2),
+            (
+                "const order = await res.json(); order['total'];".into(),
+                "total",
+                3,
+                1,
+            ),
+            (
+                "const order = await res.json(); order?.['total'];".into(),
+                "total",
+                3,
+                1,
+            ),
+            (
+                "const order = await res.json(); order[`total`];".into(),
+                "total",
+                3,
+                1,
+            ),
+            (
+                format!("const r = await axios.get({url}); r['data'].total;"),
+                "total",
+                3,
+                2,
+            ),
+            (
+                "(await res.json())
+  .total;"
+                    .into(),
+                "total",
+                4,
+                1,
+            ),
+            (
+                "(await res.json()).total.toFixed();".into(),
+                "total.toFixed",
+                3,
+                1,
+            ),
+        ];
+        for (body, field, line, calls) in cases {
+            let code = format!(
+                "async function read() {{
+const res = await fetch({url});
+{body}
+}}"
+            );
+            let result = extract_file_with_context("orders.ts", &code, ctx).unwrap();
+            assert_eq!(result.calls.len(), calls, "{body}");
+            let reads: Vec<_> = result
+                .field_reads
+                .iter()
+                .map(|read| (read.field_path.as_str(), read.line))
+                .collect();
+            assert_eq!(reads, [(field, line)], "{body}");
+        }
+    }
+
+    // Keep the readable prefix of an indexed expression in helpers and direct reads.
+    #[test]
+    fn traces_field_prefix_before_an_unresolved_index() {
+        let services = customer_services();
+        for index in ["0", "i"] {
+            let code = format!(
+                "function render(o) {{ console.log(o.items[{index}]); }}\n\
+                 const res = await fetch('http://customer-service/orders/42');\n\
+                 const order = await res.json();\n\
+                 console.log(order.items[{index}]);\n\
+                 render(order);"
+            );
+            let result = extract_file("orders.ts", &code, &services).unwrap();
+            let mut reads: Vec<_> = result
+                .field_reads
+                .iter()
+                .map(|read| (read.field_path.as_str(), read.line))
+                .collect();
+            reads.sort_unstable();
+            assert_eq!(reads, [("items", 1), ("items", 4)], "index {index}");
+
+            let vue = format!(
+                "<script setup>\n\
+                 const res = await fetch('http://customer-service/orders/42');\n\
+                 const order = await res.json();\n\
+                 </script>\n\
+                 <template>{{{{ order.items[{index}] }}}}</template>"
+            );
+            let result = extract_file("Order.vue", &vue, &services).unwrap();
+            let reads: Vec<_> = result
+                .field_reads
+                .iter()
+                .map(|read| (read.field_path.as_str(), read.line))
+                .collect();
+            assert_eq!(reads, [("items", 5)], "Vue template with index {index}");
+        }
+    }
+
+    // Reject dynamic keys, Promise members, and unrelated calls as payload reads.
+    #[test]
+    fn ignores_untraceable_call_roots_and_keys() {
+        let services = customer_services();
+        for body in [
+            "order[k];",
+            "order[0];",
+            "order[`t_${x}`];",
+            "order['a.b'];",
+            "order[''];",
+            "res.json().total;",
+            "const t = res.json()['total'];",
+            "await res.json().total;",
+            "axios.get('http://customer-service/orders/42').data.total;",
+            "foo().total;",
+            "(await unknownHelper()).total;",
+        ] {
+            let code = format!(
+                "const res = await fetch('http://customer-service/orders/42'); const order = await res.json(); {body}"
+            );
+            let result = extract_file("orders.ts", &code, &services).unwrap();
+            assert!(
+                result.field_reads.is_empty(),
+                "{body}: {:?}",
+                result.field_reads
+            );
+        }
     }
 
     // Verify that static keys after opaque entries remain usable and ambiguous options stay unknown.
