@@ -329,13 +329,45 @@ target_service = "customer-service"
             5,
         ),
         ("multiline.ts", "(await res.json())\n  .total;", 5),
+        (
+            "then-chain.ts",
+            "fetch(url).then(r => r.json()).then(o => o.total);",
+            4,
+        ),
+        (
+            "then-await.ts",
+            "const order = await fetch(url).then(r => r.json());\norder.total;",
+            5,
+        ),
+        ("then-json.ts", "res.json().then(o => o.total);", 4),
+        (
+            "then-axios.ts",
+            "axios.get(url).then(r => r.data.total);",
+            4,
+        ),
+        (
+            "then-imported.ts",
+            "fetch(url)\n  .then(r => r.json())\n  .then(o => o.total);",
+            7,
+        ),
     ];
     for (file, body, _) in cases {
         let source = format!(
             "const url = 'http://customer-service/customers/42';\nasync function read() {{\nconst res = await fetch(url);\n{body}\n}}"
         );
+        // An import turns on the cross-file pass, which must not repeat the read.
+        let source = if file == "then-imported.ts" {
+            format!("import {{ noop }} from './noop';\n{source}")
+        } else {
+            source
+        };
         workspace.write("billing-service", file, &source);
     }
+    workspace.write(
+        "billing-service",
+        "noop.ts",
+        "export const noop = () => {};",
+    );
     let repo = workspace.root.join("billing-service");
     git(&repo, &["add", "."]);
     git(
