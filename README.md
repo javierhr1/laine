@@ -138,17 +138,17 @@ The composite GitHub Action posts or updates one sticky PR comment (with `--no-s
 Minimal step (`fetch-depth: 0` on the API checkout, `pull-requests: write` for comments; defaults to `format: markdown`, `comment-pr: "true"`):
 
 ```yaml
-- uses: javierhr1/laine@main
+- uses: javierhr1/laine@v0.3.0
   with:
     config: laine.toml
     repo: orders-api
     base: ${{ github.event.pull_request.base.sha }}
     head: ${{ github.event.pull_request.head.sha }}
-    laine-version: source
+    laine-version: v0.3.0
 ```
 
 See [docs/github-action.md](./docs/github-action.md) for the complete workflow, inputs, outputs, private repo tokens, SARIF upload, and full comment sample.
-For a prebuilt binary, pin the Action and `laine-version` to the same published release tag.
+Keep the Action ref and `laine-version` on the same published release tag to download the prebuilt binary. Set `laine-version: source` to compile with Cargo if no compatible binary is on `PATH`.
 
 ## Tell Laine which repositories belong together
 

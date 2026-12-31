@@ -10,6 +10,7 @@ Push a branch with the proposed version and run `gh workflow run release.yml --r
 2. From the exact reviewed commit on `main`, create and push an annotated tag matching the workspace version, such as `v0.3.0`. The tag ruleset makes this ref immutable.
 3. Watch the Release workflow. Verify that GitHub Releases has the three archives, their checksum sidecars, and `SHA256SUMS.txt`. Confirm the Scoop and Homebrew files reach `main`.
 4. Run `gh workflow run verify-install.yml` to test Scoop, Homebrew, and the composite action against the latest release. Add `-f tag=vX.Y.Z` to select a release. Older tags run only the composite action checks.
+5. Update the Action ref and `laine-version` in the examples in `README.md`, `docs/github-action.md`, and the website when present to match the new release tag.
 
 ## Recover
 
