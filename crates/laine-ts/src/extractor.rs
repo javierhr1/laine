@@ -9,9 +9,10 @@ use laine_core::request::{
 use laine_core::url::{resolve_custom_client_url, resolve_http_service_url, resolve_url_with_base};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern,
-    CallExpression, Expression, FormalParameters, Function, ObjectExpression, ObjectPropertyKind,
-    Program, PropertyKey, Statement, TSTypeAnnotation, TemplateLiteral, VariableDeclarator,
+    Argument, ArrowFunctionBody, AssignmentExpression, AssignmentOperator, AssignmentTarget,
+    BindingPattern, CallExpression, Expression, FormalParameters, Function, ObjectExpression,
+    ObjectPropertyKind, Program, PropertyKey, Statement, TSTypeAnnotation, TemplateLiteral,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{
     MemberRoot, extract_identifier_chain, extract_member_chain, join_field_path,
-    mark_inner_member_spans, unwrap_expr,
+    mark_inner_member_spans, unwrap_expr, unwrap_with_await,
 };
 use crate::cross_file::FileAxiosImports;
 use crate::vue::{extract_vue_scripts_with_setup, extract_vue_template_expressions};
@@ -347,6 +348,8 @@ enum VarBinding {
         prefix: String,
         is_vue_ref: bool,
     },
+    /// A promise chain that yields the inner binding once awaited.
+    Promise(Box<VarBinding>),
 }
 
 impl VarBinding {
@@ -602,6 +605,9 @@ struct FileExtractor<'s> {
     call_results: HashMap<Span, Option<(CallResultShape, usize)>>,
     seen_member_spans: HashSet<u32>,
     seen_reads: HashSet<(usize, String, usize)>,
+    promise_results: HashMap<Span, Option<VarBinding>>,
+    /// Fulfilled values of `.then` callbacks, keyed by their parameter list.
+    then_params: HashMap<Span, VarBinding>,
 }
 
 impl<'s> FileExtractor<'s> {
@@ -625,6 +631,8 @@ impl<'s> FileExtractor<'s> {
             call_results: HashMap::new(),
             seen_member_spans: HashSet::new(),
             seen_reads: HashSet::new(),
+            promise_results: HashMap::new(),
+            then_params: HashMap::new(),
         }
     }
 
@@ -1392,8 +1400,8 @@ impl<'s> FileExtractor<'s> {
     }
 
     fn resolve_binding_from_expr(&mut self, expr: &Expression<'_>) -> Option<VarBinding> {
-        let unwrapped = unwrap_expr(expr);
-        match unwrapped {
+        let (unwrapped, awaited) = unwrap_with_await(expr);
+        let binding = match unwrapped {
             Expression::StringLiteral(lit) => lit
                 .value
                 .as_str()
@@ -1412,11 +1420,122 @@ impl<'s> FileExtractor<'s> {
             | Expression::ComputedMemberExpression(_)
             | Expression::ChainExpression(_) => self.resolve_member_binding(unwrapped),
             _ => None,
+        };
+        match binding {
+            Some(VarBinding::Promise(inner)) if awaited => Some(*inner),
+            other => other,
         }
+    }
+
+    /// Resolves `.then`, `.catch` and `.finally` on a tracked response or promise chain.
+    fn resolve_promise_chain(&mut self, call: &CallExpression<'_>) -> Option<VarBinding> {
+        let Expression::StaticMemberExpression(member) = unwrap_expr(&call.callee) else {
+            return None;
+        };
+        let method = member.property.name.as_str();
+        if !matches!(method, "then" | "catch" | "finally") {
+            return None;
+        }
+        if let Some(result) = self.promise_results.get(&call.span) {
+            return result.clone();
+        }
+        let (receiver, awaited) = unwrap_with_await(&member.object);
+        if awaited
+            || !matches!(
+                receiver,
+                Expression::CallExpression(_) | Expression::Identifier(_)
+            )
+        {
+            return None;
+        }
+        let input = match self.resolve_binding_from_expr(receiver)? {
+            VarBinding::Promise(inner) => *inner,
+            binding @ (VarBinding::FetchResponse { .. }
+            | VarBinding::AxiosResponse { .. }
+            | VarBinding::JsonPayload { .. }) => binding,
+            _ => return None,
+        };
+        // Rejection and cleanup handlers never receive the response.
+        let output = if method == "then" {
+            self.resolve_fulfilled_value(call, input)
+        } else {
+            Some(input)
+        };
+        let result = output.map(|value| VarBinding::Promise(Box::new(value)));
+        self.promise_results.insert(call.span, result.clone());
+        result
+    }
+
+    /// Binds the first parameter of an inline `.then` callback and resolves what it returns.
+    fn resolve_fulfilled_value(
+        &mut self,
+        call: &CallExpression<'_>,
+        input: VarBinding,
+    ) -> Option<VarBinding> {
+        let Some(handler) = call.arguments.first() else {
+            return Some(input);
+        };
+        let output = match unwrap_expr(handler.as_expression()?) {
+            Expression::NullLiteral(_) => return Some(input),
+            Expression::Identifier(ident) if ident.name == "undefined" => return Some(input),
+            Expression::ArrowFunctionExpression(arrow) => {
+                self.then_params.insert(arrow.params.span, input);
+                let return_type = self.extract_fn_return_type(arrow.return_type.as_deref());
+                self.return_type_stack.push(return_type);
+                self.push_scope();
+                self.visit_formal_parameters(&arrow.params);
+                let output = match &arrow.body {
+                    ArrowFunctionBody::FunctionBody(body) => {
+                        self.resolve_returned_value(&body.statements)
+                    }
+                    body => body
+                        .as_expression()
+                        .and_then(|expr| self.resolve_binding_from_expr(expr)),
+                };
+                self.pop_scope();
+                self.return_type_stack.pop();
+                output
+            }
+            Expression::FunctionExpression(func) => {
+                self.then_params.insert(func.params.span, input);
+                let return_type = self.extract_fn_return_type(func.return_type.as_deref());
+                self.return_type_stack.push(return_type);
+                self.push_scope();
+                self.visit_formal_parameters(&func.params);
+                let output = func
+                    .body
+                    .as_ref()
+                    .and_then(|body| self.resolve_returned_value(&body.statements));
+                self.pop_scope();
+                self.return_type_stack.pop();
+                output
+            }
+            _ => None,
+        };
+        // A returned promise is flattened into the chain.
+        match output {
+            Some(VarBinding::Promise(inner)) => Some(*inner),
+            other => other,
+        }
+    }
+
+    // Walk the statements before the top-level `return` so its locals resolve.
+    fn resolve_returned_value(&mut self, statements: &[Statement<'_>]) -> Option<VarBinding> {
+        for statement in statements {
+            if let Statement::ReturnStatement(ret) = statement {
+                return self.resolve_binding_from_expr(ret.argument.as_ref()?);
+            }
+            self.visit_statement(statement);
+        }
+        None
     }
 
     // Resolve direct clients, response conversions, and supported wrappers.
     fn resolve_call_binding(&mut self, call: &CallExpression<'_>) -> Option<VarBinding> {
+        if let Some(chain) = self.resolve_promise_chain(call) {
+            return Some(chain);
+        }
+
         // Local `axios.create({ baseURL })`
         if let Some(instance) = self.detect_axios_create(call) {
             return Some(instance);
@@ -1566,6 +1685,7 @@ impl<'s> FileExtractor<'s> {
             MemberRoot::Identifier(name) => self.lookup_var(name)?.clone(),
             MemberRoot::Call { call, awaited } => match self.resolve_call_binding(call)? {
                 binding @ VarBinding::UseFetchResponse(_) => binding,
+                VarBinding::Promise(inner) if awaited => *inner,
                 binding if awaited => binding,
                 _ => return None,
             },
@@ -1765,6 +1885,12 @@ impl<'a> Visit<'a> for FileExtractor<'_> {
         if let Some(rest) = &params.rest {
             self.register_unassigned_pattern(&rest.rest.argument);
         }
+        // Bound after the reset above so the callback's own scope keeps the value.
+        if let Some(binding) = self.then_params.get(&params.span).cloned()
+            && let Some(first) = params.items.first()
+        {
+            self.bind_pattern(&first.pattern, binding);
+        }
         walk::walk_formal_parameters(self, params);
     }
 
@@ -1848,6 +1974,8 @@ impl<'a> Visit<'a> for FileExtractor<'_> {
     /// Records HTTP calls and associates Zod validators with their response.
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         let _ = self.process_http_call(call);
+        // Resolve before walking so callback parameters are known when visited.
+        let _ = self.resolve_promise_chain(call);
         if let Some(schema_name) = crate::zod::extract_zod_parse_schema_reference(call)
             && let Some(arg_expr) = call.arguments.first().and_then(Argument::as_expression)
             && let Some(VarBinding::JsonPayload {
@@ -2406,6 +2534,78 @@ const res = await fetch({url});
                 .map(|read| (read.field_path.as_str(), read.line))
                 .collect();
             assert_eq!(reads, [(field, line)], "{body}");
+        }
+    }
+
+    // Follow fulfilled values through same-file promise chains.
+    #[test]
+    fn follows_same_file_promise_chains() {
+        let services = customer_services();
+        let url = "'http://customer-service/orders/42'";
+        let json = "fetch(url).then(r => r.json())";
+        let cases = [
+            format!("{json}.then(o => o.total);"),
+            format!("const order = await {json}; order.total;"),
+            "const res = await fetch(url); res.json().then(o => o.total);".into(),
+            "axios.get(url).then(r => r.data.total);".into(),
+            "axios.get(url).then(r => r.data).then(o => o.total);".into(),
+            "axios.get(url).then(({ data }) => data.total);".into(),
+            format!("const {{ total }} = await {json};"),
+            format!("{json}.then(({{ total }}) => total);"),
+            format!("{json}.then(o => o[\"total\"]);"),
+            format!("(await {json}).total;"),
+            format!("const p = {json}; const order = await p; order.total;"),
+            format!("const p = {json}; p.then(o => o.total);"),
+            "fetch(url).then(r => { return r.json(); }).then(o => { return o.total; });".into(),
+            format!("{json}.then(function (o) {{ return o.total; }});"),
+            "fetch(url).then(async r => { const body = await r.json(); return body; }).then(o => o.total);"
+                .into(),
+            format!("const order = await {json}.finally(() => done()); order.total;"),
+            format!("const order = await {json}.catch(() => null); order.total;"),
+            format!("{json}.catch(err => report(err)).then(o => o.total);"),
+            format!("{json}.then(undefined, err => report(err)).then(o => o.total);"),
+            format!("{json}.then(o => o).then(o => o.total);"),
+        ];
+        for body in cases {
+            let code = format!("async function read() {{\nconst url = {url};\n{body}\n}}");
+            let result = extract_file("orders.ts", &code, &services).unwrap();
+            assert_eq!(result.calls.len(), 1, "{body}");
+            let reads: Vec<_> = result
+                .field_reads
+                .iter()
+                .map(|read| (read.field_path.as_str(), read.line))
+                .collect();
+            assert_eq!(reads, [("total", 3)], "{body}");
+        }
+    }
+
+    // Unrelated promises, rejection values and unawaited chains must not yield reads.
+    #[test]
+    fn ignores_values_that_are_not_fulfilled_responses() {
+        let services = customer_services();
+        let url = "'http://customer-service/orders/42'";
+        let json = "fetch(url).then(r => r.json())";
+        let cases = [
+            "somePromise().then(o => o.total);".into(),
+            "Promise.resolve(x).then(o => o.total);".into(),
+            format!("{json}.catch(err => err.total);"),
+            format!("{json}.then(undefined, err => err.total);"),
+            format!("{json}.then(o => o.id, err => err.total);"),
+            format!("{json}.finally(o => o.total);"),
+            format!("{json}.then(o => o.id); o.total;"),
+            format!("const o = local; {json}.then(o => o.id); o.total;"),
+            format!("const p = {json}; p.total;"),
+            format!("{json}.total;"),
+            format!("{json}.then(() => local).then(o => o.total);"),
+        ];
+        for body in cases {
+            let code = format!("async function read() {{\nconst url = {url};\n{body}\n}}");
+            let result = extract_file("orders.ts", &code, &services).unwrap();
+            assert!(
+                result.field_reads.iter().all(|r| r.field_path != "total"),
+                "{body}: {:?}",
+                result.field_reads
+            );
         }
     }
 

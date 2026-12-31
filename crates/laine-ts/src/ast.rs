@@ -23,7 +23,9 @@ pub(crate) fn unwrap_expr<'e, 'a>(expr: &'e Expression<'a>) -> &'e Expression<'a
 }
 
 // Track whether the wrappers around this expression include an await.
-fn unwrap_with_await<'e, 'a>(mut expr: &'e Expression<'a>) -> (&'e Expression<'a>, bool) {
+pub(crate) fn unwrap_with_await<'e, 'a>(
+    mut expr: &'e Expression<'a>,
+) -> (&'e Expression<'a>, bool) {
     let mut awaited = false;
     loop {
         expr = match expr {
